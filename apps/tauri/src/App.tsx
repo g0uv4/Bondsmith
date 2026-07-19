@@ -1,0 +1,640 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { AgentIcon } from "./AgentIcons";
+import type {
+  AppSnapshot,
+  ApplyResult,
+  DetectResult,
+  PendingDecisionView,
+  PreviewResult,
+  Session,
+} from "./types";
+import "./styles/fluent.css";
+
+type WizardStep = "hidden" | "welcome" | "agents" | "preview" | "done";
+type AgentId = "claude" | "codex" | "grok";
+
+const AGENTS: AgentId[] = ["claude", "codex", "grok"];
+
+function agentLabel(a: string) {
+  if (a === "claude") return "Claude";
+  if (a === "codex") return "Codex";
+  return "Grok Build";
+}
+
+function statusLabel(s: Session) {
+  if (s.status === "waiting") return "Pending";
+  if (s.status === "done") return "Done";
+  if (s.status === "error") return "Error";
+  return "Running";
+}
+
+export default function App() {
+  const [snapshot, setSnapshot] = useState<AppSnapshot>({ sessions: [], pending: [] });
+  const [expanded, setExpanded] = useState(false);
+  const [wizard, setWizard] = useState<WizardStep>("hidden");
+  const [detect, setDetect] = useState<DetectResult | null>(null);
+  const [openAgent, setOpenAgent] = useState<AgentId | null>(null);
+  const [selected, setSelected] = useState<Record<string, boolean>>({
+    claude: true,
+    grok: true,
+    codex: true,
+  });
+  const [preview, setPreview] = useState<{ agent: string; path: string; after: string } | null>(
+    null,
+  );
+  const [installMsg, setInstallMsg] = useState("");
+
+  useEffect(() => {
+    void invoke<AppSnapshot>("get_snapshot").then(setSnapshot).catch(() => undefined);
+    void invoke<boolean>("get_expanded").then(setExpanded).catch(() => undefined);
+    void invoke<DetectResult>("detect_agents").then(setDetect).catch(() => undefined);
+    void invoke<boolean>("needs_onboarding")
+      .then((need) => {
+        if (need) setWizard("welcome");
+      })
+      .catch(() => undefined);
+
+    let unsubs: Array<() => void> = [];
+    void listen<AppSnapshot>("sessions://update", (e) => setSnapshot(e.payload)).then((u) =>
+      unsubs.push(u),
+    );
+    void listen<boolean>("expanded://update", (e) => setExpanded(e.payload)).then((u) =>
+      unsubs.push(u),
+    );
+    void listen<boolean>("onboarding://show", (e) => {
+      if (e.payload) setWizard("welcome");
+    }).then((u) => unsubs.push(u));
+
+    return () => {
+      for (const u of unsubs) u();
+    };
+  }, []);
+
+  const sessions = snapshot.sessions;
+
+  /** Drag edges/corner to resize expanded panel (solid island — no click-through). */
+  const onResizePointerDown = useCallback(
+    (edge: "e" | "s" | "se") => (e: React.PointerEvent) => {
+      if (!expanded) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const startX = e.screenX;
+      const startY = e.screenY;
+      const target = e.currentTarget as HTMLElement;
+      target.setPointerCapture(e.pointerId);
+
+      void (async () => {
+        const [startW, startH] = await invoke<[number, number]>("get_window_size");
+        await invoke("set_resizing", { active: true });
+        const onMove = (ev: PointerEvent) => {
+          const dx = ev.screenX - startX;
+          const dy = ev.screenY - startY;
+          let w = startW;
+          let h = startH;
+          if (edge === "e" || edge === "se") w = startW + dx;
+          if (edge === "s" || edge === "se") h = startH + dy;
+          void invoke("resize_to", { width: w, height: h });
+        };
+        const onUp = (ev: PointerEvent) => {
+          try {
+            target.releasePointerCapture(ev.pointerId);
+          } catch {
+            /* released */
+          }
+          target.removeEventListener("pointermove", onMove);
+          target.removeEventListener("pointerup", onUp);
+          target.removeEventListener("pointercancel", onUp);
+          void invoke("set_resizing", { active: false });
+        };
+        target.addEventListener("pointermove", onMove);
+        target.addEventListener("pointerup", onUp);
+        target.addEventListener("pointercancel", onUp);
+      })();
+    },
+    [expanded],
+  );
+
+  const waiting = useMemo(
+    () => snapshot.pending,
+    [snapshot.pending],
+  );
+  const primaryWait: PendingDecisionView | undefined = waiting[0];
+
+  const agentRows = useMemo(() => {
+    return AGENTS.map((id) => {
+      const own = sessions.filter((s) => s.source === id);
+      const waitN = snapshot.pending.filter((pending) => pending.source === id).length;
+      const runN = own.filter((s) => s.status === "running" || s.status === "waiting").length;
+      const det = detect?.[id];
+      const connected = !!(det && det.found);
+      const installed = !!(det && det.installed);
+      return {
+        id,
+        sessions: own
+          .slice()
+          .sort((a, b) => b.updated_at - a.updated_at)
+          .slice(0, 8),
+        waitN,
+        runN,
+        connected,
+        installed,
+        kind: det?.kind ?? "",
+      };
+    });
+  }, [sessions, snapshot.pending, detect]);
+
+  const onDecision = useCallback(async (id: string, decision: "allow" | "deny") => {
+    await invoke("submit_decision", { id, decision });
+    const next = await invoke<AppSnapshot>("get_snapshot");
+    setSnapshot(next);
+  }, []);
+
+  useEffect(() => {
+    if (!primaryWait?.id) return;
+    if (
+      primaryWait.source === "claude" ||
+      primaryWait.source === "codex" ||
+      primaryWait.source === "grok"
+    ) {
+      setOpenAgent(primaryWait.source);
+    }
+    const onKey = (e: KeyboardEvent) => {
+      const id = primaryWait.id;
+      if (e.key === "y" || e.key === "Y") void onDecision(id, "allow");
+      if (e.key === "n" || e.key === "N") void onDecision(id, "deny");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [primaryWait, onDecision]);
+
+  const toggle = useCallback(async () => {
+    const next = !expanded;
+    await invoke<boolean>("set_expanded", { expanded: next });
+    setExpanded(next);
+    if (!next) setOpenAgent(null);
+  }, [expanded]);
+
+  /**
+   * Shared drag-vs-tap gesture for the pill and each agent capsule:
+   * - move past threshold → Tauri startDragging (move window)
+   * - release without moving → run that element's tap action
+   */
+  const pillPointer = useCallback(
+    (onTap: () => void) => (e: React.PointerEvent) => {
+      if (e.button !== 0) return;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let dragged = false;
+
+      const onMove = (ev: PointerEvent) => {
+        if (dragged) return;
+        if (Math.abs(ev.clientX - startX) > 4 || Math.abs(ev.clientY - startY) > 4) {
+          dragged = true;
+          void getCurrentWindow()
+            .startDragging()
+            .catch(() => undefined);
+        }
+      };
+      const onUp = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        if (!dragged) onTap();
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    },
+    [],
+  );
+
+  /** Expand (if needed) and jump straight into one agent's sessions. */
+  const openAgentDirect = useCallback(
+    async (id: AgentId) => {
+      if (!expanded) {
+        await invoke<boolean>("set_expanded", { expanded: true });
+        setExpanded(true);
+      }
+      setOpenAgent(id);
+    },
+    [expanded],
+  );
+
+  const loadDetect = async () => {
+    const d = await invoke<DetectResult>("detect_agents");
+    setDetect(d);
+    setSelected({
+      claude: d.claude.found,
+      grok: d.grok.found,
+      codex: d.codex.found,
+    });
+  };
+
+  const pillLabel = waiting.length > 0 ? `${waiting.length} Pending` : "Agentic AI";
+  const openRow = openAgent ? agentRows.find((a) => a.id === openAgent) : null;
+
+  const agentDotState = useCallback(
+    (id: AgentId): "idle" | "running" | "pending" => {
+      const row = agentRows.find((a) => a.id === id);
+      if (!row) return "idle";
+      if (row.waitN > 0) return "pending";
+      if (row.runN > 0) return "running";
+      return "idle";
+    },
+    [agentRows],
+  );
+
+  return (
+    <div className="app">
+      <div
+        className="pill"
+        title={`Bondsmiths · ${pillLabel} — drag to move · tap an agent`}
+        onPointerDown={pillPointer(() => void toggle())}
+      >
+        <span
+          className={`pill-home ${waiting.length ? "warn" : ""} ${expanded ? "open" : ""}`}
+          role="button"
+          tabIndex={0}
+          aria-label={
+            waiting.length > 0 ? `${waiting.length} pending` : expanded ? "Collapse" : "Expand"
+          }
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              void toggle();
+            }
+          }}
+        >
+          {waiting.length > 0 ? (
+            <span className="home-count">{waiting.length}</span>
+          ) : (
+            <span className="home-chev" aria-hidden />
+          )}
+        </span>
+
+        <span className="pill-sep" aria-hidden />
+
+        <span className="agent-caps" aria-label="Agent status">
+          {AGENTS.map((id) => {
+            const st = agentDotState(id);
+            const label = `${agentLabel(id)}: ${
+              st === "pending" ? "Pending" : st === "running" ? "Running" : "Idle"
+            }`;
+            return (
+              <span
+                key={id}
+                className={`agent-cap ${id} ${st}`}
+                role="button"
+                tabIndex={0}
+                title={label}
+                aria-label={label}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  pillPointer(() => void openAgentDirect(id))(e);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void openAgentDirect(id);
+                  }
+                }}
+              >
+                <AgentIcon id={id} size={15} />
+                <span className="cap-pip" aria-hidden />
+              </span>
+            );
+          })}
+        </span>
+      </div>
+
+      {expanded && (
+        <div className="panel">
+          <div
+            className="resize-handle resize-e"
+            title="Drag to resize"
+            onPointerDown={onResizePointerDown("e")}
+          />
+          <div
+            className="resize-handle resize-s"
+            title="Drag to resize"
+            onPointerDown={onResizePointerDown("s")}
+          />
+          <div
+            className="resize-handle resize-se"
+            title="Drag to resize"
+            onPointerDown={onResizePointerDown("se")}
+          />
+          {wizard !== "hidden" ? (
+            <div className="wizard">
+              {wizard === "welcome" && (
+                <>
+                  <h2>Connect AI</h2>
+                  <p className="msg">
+                    Connect Claude, Codex, and Grok Build. Tap a name to open its conversations.
+                  </p>
+                  <div className="toolbar">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await loadDetect();
+                        setWizard("agents");
+                      }}
+                    >
+                      Continue
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await invoke("mark_onboarded");
+                        setWizard("hidden");
+                      }}
+                    >
+                      Later
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {wizard === "agents" && detect && (
+                <>
+                  <h2>Choose agents to connect</h2>
+                  {AGENTS.map((a) => {
+                    const info = detect[a];
+                    return (
+                      <label
+                        key={a}
+                        className="row"
+                        style={{
+                          cursor: info.found ? "pointer" : "not-allowed",
+                          opacity: info.found ? 1 : 0.5,
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          disabled={!info.found}
+                          checked={!!selected[a] && info.found}
+                          onChange={(e) =>
+                            setSelected((s) => ({ ...s, [a]: e.target.checked }))
+                          }
+                        />
+                        <div className="meta">
+                          <div className="t">{agentLabel(a)}</div>
+                          <div className="s">
+                            {info.kind ? `${info.kind} · ` : ""}
+                            {info.found
+                              ? info.installed
+                                ? "Hooks installed"
+                                : "Detected · ready to install"
+                              : "Not found on this machine"}
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                  <div className="toolbar">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const first = AGENTS.find((a) => selected[a]);
+                        if (!first) {
+                          setInstallMsg("Select at least one agent");
+                          return;
+                        }
+                        const p = await invoke<PreviewResult>("preview_install", {
+                          agent: first,
+                        });
+                        setPreview({ agent: first, path: p.path, after: p.after });
+                        setWizard("preview");
+                      }}
+                    >
+                      Preview & install
+                    </button>
+                    <button type="button" onClick={() => setWizard("welcome")}>
+                      Back
+                    </button>
+                  </div>
+                  {installMsg && <p className="msg">{installMsg}</p>}
+                </>
+              )}
+
+              {wizard === "preview" && (
+                <>
+                  <h2>Preview · {preview ? agentLabel(preview.agent) : ""}</h2>
+                  <p className="msg">{preview?.path}</p>
+                  {preview && <pre>{preview.after.slice(0, 1800)}</pre>}
+                  <div className="toolbar">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const agents = AGENTS.filter((a) => selected[a]);
+                        const lines: string[] = [];
+                        for (const a of agents) {
+                          const r = await invoke<ApplyResult>("apply_install", { agent: a });
+                          lines.push(
+                            `${agentLabel(a)}: ${r.ok ? "OK" : "FAIL " + (r.error ?? "")}`,
+                          );
+                        }
+                        setInstallMsg(lines.join("\n"));
+                        await invoke("mark_onboarded");
+                        await loadDetect();
+                        setWizard("done");
+                      }}
+                    >
+                      Install selected
+                    </button>
+                    <button type="button" onClick={() => setWizard("agents")}>
+                      Back
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {wizard === "done" && (
+                <>
+                  <h2>Done</h2>
+                  <p className="msg">
+                    The home view always shows 3 agents. Open one to see its sessions.
+                  </p>
+                  {installMsg && <pre>{installMsg}</pre>}
+                  <div className="toolbar">
+                    <button type="button" onClick={() => setWizard("hidden")}>
+                      Get started
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          ) : openRow ? (
+            <>
+              <div className="toolbar">
+                <button type="button" onClick={() => setOpenAgent(null)}>
+                  ← Agentic AI
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void invoke<AppSnapshot>("inject_permission", { source: openRow.id }).then(
+                      setSnapshot,
+                    )
+                  }
+                >
+                  Simulate permission
+                </button>
+              </div>
+
+              <div className="row agent-head">
+                <span className="avatar avatar-icon">
+                  <AgentIcon id={openRow.id} size={18} />
+                </span>
+                <div className="meta">
+                  <div className="t">{agentLabel(openRow.id)}</div>
+                </div>
+              </div>
+
+              {openRow.sessions.length === 0 && (
+                <div className="empty">No conversations yet.</div>
+              )}
+
+              {openRow.sessions
+                .filter(
+                  (s) =>
+                    s.status === "running" || s.status === "done" || s.status === "waiting",
+                )
+                .map((s) => (
+                  <div
+                    className={`row session-row ${
+                      s.status === "waiting" || s.status === "running"
+                        ? "is-running"
+                        : s.status === "done"
+                          ? "is-done"
+                          : ""
+                    }`}
+                    key={s.session_id}
+                  >
+                    <div className="meta">
+                      <div className="t" title={s.title}>
+                        {s.title || "Untitled conversation"}
+                      </div>
+                      <div className="s">
+                        {s.cwd ? s.cwd.replace(/^.*[\\/]/, "") || s.cwd : ""}
+                      </div>
+                    </div>
+                    <span
+                      className={`chip ${
+                        s.status === "waiting"
+                          ? "wait"
+                          : s.status === "running"
+                            ? "run"
+                            : s.status === "done"
+                              ? "done"
+                              : ""
+                      }`}
+                    >
+                      {statusLabel(s)}
+                    </span>
+                  </div>
+                ))}
+
+              {primaryWait?.source === openRow.id && (
+                  <div className="perm">
+                    <div className="warn">
+                      Permission needed · {primaryWait.tool}
+                    </div>
+                    <div className="file">{primaryWait.detail}</div>
+                    <div className="btns">
+                      <button
+                        type="button"
+                        className="btn btn-deny"
+                        onClick={() =>
+                          void onDecision(primaryWait.id, "deny")
+                        }
+                      >
+                        Deny (N)
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-allow"
+                        onClick={() =>
+                          void onDecision(primaryWait.id, "allow")
+                        }
+                      >
+                        Allow (Y)
+                      </button>
+                    </div>
+                  </div>
+                )}
+            </>
+          ) : (
+            <>
+              <div className="toolbar">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await loadDetect();
+                    setWizard("welcome");
+                  }}
+                >
+                  Connect AI
+                </button>
+              </div>
+
+              {agentRows.map((a) => (
+                <button
+                  type="button"
+                  key={a.id}
+                  className="row agent-row"
+                  onClick={() => setOpenAgent(a.id)}
+                >
+                  <span className="avatar avatar-icon">
+                    <AgentIcon id={a.id} size={18} />
+                  </span>
+                  <div className="meta">
+                    <div className="t">{agentLabel(a.id)}</div>
+                  </div>
+                  {a.waitN > 0 ? (
+                    <span className="chip wait">{a.waitN} Pending</span>
+                  ) : a.runN > 0 ? (
+                    <span className="chip run">{a.runN} Running</span>
+                  ) : null}
+                </button>
+              ))}
+
+              {primaryWait && (
+                <div className="perm">
+                  <div className="warn">
+                    Permission needed · {agentLabel(primaryWait.source)} ·{" "}
+                    {primaryWait.tool}
+                  </div>
+                  <div className="file">{primaryWait.detail}</div>
+                  <div className="btns">
+                    <button
+                      type="button"
+                      className="btn btn-deny"
+                      onClick={() =>
+                        void onDecision(primaryWait.id, "deny")
+                      }
+                    >
+                      Deny (N)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-allow"
+                      onClick={() =>
+                        void onDecision(primaryWait.id, "allow")
+                      }
+                    >
+                      Allow (Y)
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {installMsg && <div className="empty">{installMsg}</div>}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

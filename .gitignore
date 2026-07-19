@@ -1,0 +1,44 @@
+node_modules/
+dist/
+out/
+target/
+.DS_Store
+*.log
+.vscode/
+.idea/
+apps/desktop/release/
+*.tsbuildinfo
+.electron-vite/
+
+# Local agent/session state and credentials
+.claude/
+.env
+.env.*
+!.env.example
+**/auth.json
+**/credentials*
+**/*token*
+**/*secret*
+**/*password*
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Generated Tauri artifacts and installers
+apps/tauri/dist/
+apps/tauri/src-tauri/gen/schemas/
+apps/tauri/src-tauri/bondsmiths-hooks-*.exe
+*.exe
+*.msi
+*.pdb
+*.dmp
+*.zip
+
+# Local deployment/session artifacts
+**/window.json
+**/onboarded.json
+**/*backup*
+**/*manifest*.json
+**/*.log
+CODEX-HANDOFF-*

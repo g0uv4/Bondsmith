@@ -1,0 +1,32 @@
+{
+  "name": "bondsmiths",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Bondsmiths — Agentic AI control surface for Claude / Codex / Grok Build",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "npm run tauri -w bondsmiths-tauri -- dev",
+    "dev:tauri": "npm run tauri -w bondsmiths-tauri -- dev",
+    "dev:ui": "npm run dev -w bondsmiths-tauri",
+    "build": "cargo build -p bondsmiths-hooks --release && npm run prepare:sidecar && npm run tauri -w bondsmiths-tauri -- build",
+    "build:tauri": "cargo build -p bondsmiths-hooks --release && npm run prepare:sidecar && npm run tauri -w bondsmiths-tauri -- build",
+    "prepare:sidecar": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-sidecar.ps1",
+    "deploy:local:debug": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/deploy-local.ps1",
+    "build:hooks": "cargo build -p bondsmiths-hooks --release",
+    "dist": "npm run build",
+    "test": "npm run test -w @bondsmiths/protocol && npm run test -w @bondsmiths/hooks-cli && cargo test -p bondsmiths-protocol",
+    "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1",
+    "hooks": "cargo run -p bondsmiths-hooks --",
+    "typecheck": "npm run build -w @bondsmiths/protocol && npm run typecheck -w @bondsmiths/hooks-cli"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.11.4",
+    "esbuild": "^0.28.1"
+  }
+}
