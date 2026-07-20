@@ -3,6 +3,19 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AgentIcon } from "./AgentIcons";
+import {
+  ackDoneAt,
+  maxDoneUpdatedAt,
+  pipStateLabel,
+  resolveAgentPipState,
+  type PipState,
+} from "./agentStatus";
+import {
+  normalizeThemePreference,
+  readSystemDark,
+  resolveTheme,
+  type ThemePreference,
+} from "./theme";
 import type {
   AppSnapshot,
   ApplyResult,
@@ -17,6 +30,11 @@ type WizardStep = "hidden" | "welcome" | "agents" | "preview" | "done";
 type AgentId = "claude" | "codex" | "grok";
 
 const AGENTS: AgentId[] = ["claude", "codex", "grok"];
+const THEME_OPTIONS: { id: ThemePreference; label: string; title: string }[] = [
+  { id: "system", label: "System", title: "Follow Windows light/dark" },
+  { id: "dark", label: "Dark", title: "Midnight Fluent" },
+  { id: "light", label: "Light", title: "Nord Mist" },
+];
 
 function agentLabel(a: string) {
   if (a === "claude") return "Claude";
@@ -46,11 +64,34 @@ export default function App() {
     null,
   );
   const [installMsg, setInstallMsg] = useState("");
+  const [themePref, setThemePref] = useState<ThemePreference>("system");
+  const [systemDark, setSystemDark] = useState(() => readSystemDark());
+  /** Per-agent: last open time (unix sec). Done pip stays green until open. */
+  const [doneAckAt, setDoneAckAt] = useState<Record<AgentId, number>>({
+    claude: 0,
+    codex: 0,
+    grok: 0,
+  });
+
+  const resolvedTheme = useMemo(
+    () => resolveTheme(themePref, systemDark),
+    [themePref, systemDark],
+  );
+
+  // Keep html/body tokens in sync (WebView solid fill uses var(--bg) on those nodes).
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", resolvedTheme);
+    document.documentElement.style.colorScheme =
+      resolvedTheme === "nord" ? "light" : "dark";
+  }, [resolvedTheme]);
 
   useEffect(() => {
     void invoke<AppSnapshot>("get_snapshot").then(setSnapshot).catch(() => undefined);
     void invoke<boolean>("get_expanded").then(setExpanded).catch(() => undefined);
     void invoke<DetectResult>("detect_agents").then(setDetect).catch(() => undefined);
+    void invoke<string>("get_theme_pref")
+      .then((t) => setThemePref(normalizeThemePreference(t)))
+      .catch(() => undefined);
     void invoke<boolean>("needs_onboarding")
       .then((need) => {
         if (need) setWizard("welcome");
@@ -68,10 +109,51 @@ export default function App() {
       if (e.payload) setWizard("welcome");
     }).then((u) => unsubs.push(u));
 
+    const mql =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-color-scheme: dark)")
+        : null;
+    if (mql) {
+      const onScheme = () => setSystemDark(mql.matches);
+      onScheme();
+      if (typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", onScheme);
+        unsubs.push(() => mql.removeEventListener("change", onScheme));
+      } else {
+        // Safari / older WebView
+        mql.addListener(onScheme);
+        unsubs.push(() => mql.removeListener(onScheme));
+      }
+    }
+
     return () => {
       for (const u of unsubs) u();
     };
   }, []);
+
+  const setThemePreference = useCallback((next: ThemePreference) => {
+    setThemePref(next);
+    void invoke<string>("set_theme_pref", { theme: next })
+      .then((saved) => setThemePref(normalizeThemePreference(saved)))
+      .catch(() => undefined);
+  }, []);
+
+  const themeControl = (
+    <div className="theme-seg" role="group" aria-label="Theme">
+      {THEME_OPTIONS.map((opt) => (
+        <button
+          key={opt.id}
+          type="button"
+          className={themePref === opt.id ? "active" : ""}
+          title={opt.title}
+          aria-pressed={themePref === opt.id}
+          onClick={() => setThemePreference(opt.id)}
+        >
+          {opt.label}
+        </button>
+      ))}
+    </div>
+  );
 
   const sessions = snapshot.sessions;
 
@@ -128,6 +210,7 @@ export default function App() {
       const own = sessions.filter((s) => s.source === id);
       const waitN = snapshot.pending.filter((pending) => pending.source === id).length;
       const runN = own.filter((s) => s.status === "running" || s.status === "waiting").length;
+      const maxDoneAt = maxDoneUpdatedAt(own);
       const det = detect?.[id];
       const connected = !!(det && det.found);
       const installed = !!(det && det.installed);
@@ -139,12 +222,24 @@ export default function App() {
           .slice(0, 8),
         waitN,
         runN,
+        maxDoneAt,
         connected,
         installed,
         kind: det?.kind ?? "",
       };
     });
   }, [sessions, snapshot.pending, detect]);
+
+  const ackAgentDone = useCallback(
+    (id: AgentId) => {
+      const row = agentRows.find((a) => a.id === id);
+      const maxDoneAt = row?.maxDoneAt ?? 0;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const next = ackDoneAt(maxDoneAt, nowSec);
+      setDoneAckAt((prev) => (prev[id] >= next ? prev : { ...prev, [id]: next }));
+    },
+    [agentRows],
+  );
 
   const onDecision = useCallback(async (id: string, decision: "allow" | "deny") => {
     await invoke("submit_decision", { id, decision });
@@ -216,9 +311,10 @@ export default function App() {
         await invoke<boolean>("set_expanded", { expanded: true });
         setExpanded(true);
       }
+      ackAgentDone(id);
       setOpenAgent(id);
     },
-    [expanded],
+    [expanded, ackAgentDone],
   );
 
   const loadDetect = async () => {
@@ -235,18 +331,21 @@ export default function App() {
   const openRow = openAgent ? agentRows.find((a) => a.id === openAgent) : null;
 
   const agentDotState = useCallback(
-    (id: AgentId): "idle" | "running" | "pending" => {
+    (id: AgentId): PipState => {
       const row = agentRows.find((a) => a.id === id);
       if (!row) return "idle";
-      if (row.waitN > 0) return "pending";
-      if (row.runN > 0) return "running";
-      return "idle";
+      return resolveAgentPipState({
+        waitN: row.waitN,
+        runN: row.runN,
+        maxDoneAt: row.maxDoneAt,
+        ackedAt: doneAckAt[id] ?? 0,
+      });
     },
-    [agentRows],
+    [agentRows, doneAckAt],
   );
 
   return (
-    <div className="app">
+    <div className="app" data-theme={resolvedTheme}>
       <div
         className="pill"
         title={`Bondsmiths · ${pillLabel} — drag to move · tap an agent`}
@@ -278,9 +377,7 @@ export default function App() {
         <span className="agent-caps" aria-label="Agent status">
           {AGENTS.map((id) => {
             const st = agentDotState(id);
-            const label = `${agentLabel(id)}: ${
-              st === "pending" ? "Pending" : st === "running" ? "Running" : "Idle"
-            }`;
+            const label = `${agentLabel(id)}: ${pipStateLabel(st)}`;
             return (
               <span
                 key={id}
@@ -325,6 +422,12 @@ export default function App() {
             title="Drag to resize"
             onPointerDown={onResizePointerDown("se")}
           />
+          {/* Always visible when expanded — survives agent drill-in, wizard, and reopen. */}
+          <div className="toolbar theme-toolbar" aria-label="Appearance">
+            <span className="theme-toolbar-label">Theme</span>
+            <span className="toolbar-spacer" />
+            {themeControl}
+          </div>
           {wizard !== "hidden" ? (
             <div className="wizard">
               {wizard === "welcome" && (
@@ -584,7 +687,10 @@ export default function App() {
                   type="button"
                   key={a.id}
                   className="row agent-row"
-                  onClick={() => setOpenAgent(a.id)}
+                  onClick={() => {
+                    ackAgentDone(a.id);
+                    setOpenAgent(a.id);
+                  }}
                 >
                   <span className="avatar avatar-icon">
                     <AgentIcon id={a.id} size={18} />

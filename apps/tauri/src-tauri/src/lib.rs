@@ -42,6 +42,8 @@ struct UiFlags {
     expanded_h: Mutex<f64>,
     /// Last known logical position (None = never set → top-center once).
     position: Mutex<Option<(f64, f64)>>,
+    /// UI theme preference: system | dark | light (persisted in window.json).
+    theme: Mutex<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +56,20 @@ struct WindowPrefs {
     y: Option<f64>,
     #[serde(default)]
     v: u32,
+    /// system | dark | light — default system (follow OS).
+    #[serde(default = "default_theme_pref")]
+    theme: String,
+}
+
+fn default_theme_pref() -> String {
+    "system".to_string()
+}
+
+fn normalize_theme_pref(raw: &str) -> String {
+    match raw {
+        "dark" | "light" | "system" => raw.to_string(),
+        _ => default_theme_pref(),
+    }
 }
 
 fn window_prefs_path() -> std::path::PathBuf {
@@ -81,6 +97,7 @@ fn load_window_prefs() -> WindowPrefs {
                 x,
                 y,
                 v: p.v.max(1),
+                theme: normalize_theme_pref(&p.theme),
             };
         }
     }
@@ -90,6 +107,7 @@ fn load_window_prefs() -> WindowPrefs {
         x: None,
         y: None,
         v: 1,
+        theme: default_theme_pref(),
     }
 }
 
@@ -97,12 +115,14 @@ fn save_window_prefs_full(flags: &UiFlags) {
     let dir = install::bondsmiths_data_dir();
     let _ = fs::create_dir_all(&dir);
     let position = *flags.position.lock();
+    let theme = flags.theme.lock().clone();
     let body = WindowPrefs {
         width: *flags.expanded_w.lock(),
         height: *flags.expanded_h.lock(),
         x: position.map(|(x, _)| x),
         y: position.map(|(_, y)| y),
         v: 2,
+        theme: normalize_theme_pref(&theme),
     };
     if let Ok(s) = serde_json::to_string_pretty(&body) {
         let _ = fs::write(window_prefs_path(), format!("{s}\n"));
@@ -379,6 +399,19 @@ fn needs_onboarding() -> bool {
 }
 
 #[tauri::command]
+fn get_theme_pref(flags: State<'_, Arc<UiFlags>>) -> String {
+    flags.theme.lock().clone()
+}
+
+#[tauri::command]
+fn set_theme_pref(flags: State<'_, Arc<UiFlags>>, theme: String) -> String {
+    let next = normalize_theme_pref(&theme);
+    *flags.theme.lock() = next.clone();
+    save_window_prefs_full(&flags);
+    next
+}
+
+#[tauri::command]
 async fn reset_window_position(
     app: AppHandle,
     flags: State<'_, Arc<UiFlags>>,
@@ -422,6 +455,7 @@ pub fn run() {
         expanded_w: Mutex::new(prefs.width),
         expanded_h: Mutex::new(prefs.height),
         position: Mutex::new(prefs.x.zip(prefs.y)),
+        theme: Mutex::new(normalize_theme_pref(&prefs.theme)),
     });
     let flags_for_setup = Arc::clone(&flags);
     let flags_managed = Arc::clone(&flags);
@@ -445,6 +479,8 @@ pub fn run() {
             set_ignore_cursor,
             mark_onboarded,
             needs_onboarding,
+            get_theme_pref,
+            set_theme_pref,
             reset_window_position,
         ])
         .setup(move |app| {
@@ -595,4 +631,24 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Bondsmiths (Tauri 2)");
+}
+
+#[cfg(test)]
+mod theme_pref_tests {
+    use super::{default_theme_pref, normalize_theme_pref};
+
+    #[test]
+    fn normalize_accepts_known_values() {
+        assert_eq!(normalize_theme_pref("system"), "system");
+        assert_eq!(normalize_theme_pref("dark"), "dark");
+        assert_eq!(normalize_theme_pref("light"), "light");
+    }
+
+    #[test]
+    fn normalize_falls_back_to_system() {
+        assert_eq!(normalize_theme_pref(""), default_theme_pref());
+        assert_eq!(normalize_theme_pref("midnight"), "system");
+        assert_eq!(normalize_theme_pref("nord"), "system");
+        assert_eq!(normalize_theme_pref("SYSTEM"), "system");
+    }
 }
