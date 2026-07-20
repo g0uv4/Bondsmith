@@ -1,16 +1,126 @@
-:root {
+/* Theme tokens: resolved scheme is data-theme="midnight" | "nord" on .app */
+
+:root,
+[data-theme="midnight"] {
   color-scheme: dark;
-  font-family: "Segoe UI", system-ui, sans-serif;
   --bg: #1b222c;
   --bg-elevated: #232b38;
   --line: rgba(255, 255, 255, 0.12);
   --text: #eef2f7;
   --muted: #a8b3c4;
   --blue: #0078d4;
+  --blue-solid: #0078d4;
   --warn: #f5c542;
   --warn-bg: rgba(245, 197, 66, 0.18);
+  --warn-text: #ffd666;
   --ok: #3dd68c;
   --ok-bg: rgba(61, 214, 140, 0.16);
+  --ok-border: rgba(61, 214, 140, 0.4);
+  --hover: rgba(255, 255, 255, 0.06);
+  --hover-strong: rgba(255, 255, 255, 0.1);
+  --surface-soft: rgba(255, 255, 255, 0.04);
+  --surface-line: rgba(255, 255, 255, 0.08);
+  --home-bg: rgba(255, 255, 255, 0.06);
+  --home-hover: rgba(255, 255, 255, 0.12);
+  --sep: rgba(255, 255, 255, 0.12);
+  --shadow-pill: 0 8px 24px rgba(0, 0, 0, 0.35);
+  --shadow-panel: 0 12px 32px rgba(0, 0, 0, 0.4);
+  --run-bg: rgba(74, 158, 255, 0.12);
+  --run-line: rgba(74, 158, 255, 0.42);
+  --run-chip-bg: rgba(74, 158, 255, 0.16);
+  --run-chip-fg: #8fc0ff;
+  --run-chip-line: rgba(74, 158, 255, 0.45);
+  --run-row-bg: rgba(74, 158, 255, 0.08);
+  --run-row-line: rgba(74, 158, 255, 0.22);
+  --pip-idle: #7c8a9c;
+  --pip-run: #4a9eff;
+  --pip-done: #3dd68c;
+  --pip-pending: #f5c542;
+  --done-bg: rgba(61, 214, 140, 0.12);
+  --done-line: rgba(61, 214, 140, 0.42);
+  --pending-bg: rgba(245, 197, 66, 0.16);
+  --pending-line: rgba(245, 197, 66, 0.6);
+  --perm-bg: rgba(0, 0, 0, 0.22);
+  --perm-line: rgba(255, 255, 255, 0.06);
+  --perm-file: #c5cedb;
+  --btn-muted-bg: rgba(255, 255, 255, 0.08);
+  --btn-muted-line: rgba(255, 255, 255, 0.12);
+  --allow-fg: #ffffff;
+  --agent-head-bg: rgba(0, 0, 0, 0.15);
+  --session-rail: rgba(255, 255, 255, 0.08);
+  --wizard-pre-bg: #0a0c12;
+  --resize-grip: rgba(255, 255, 255, 0.35);
+  --chip-bg: rgba(255, 255, 255, 0.08);
+  --seg-bg: rgba(0, 0, 0, 0.22);
+  --seg-active-bg: rgba(255, 255, 255, 0.12);
+  --seg-active-fg: var(--text);
+  /* Agent brand tokens (dark-tuned) */
+  --agent-claude: #d97757;
+  --agent-codex: #e8eaed;
+  --agent-grok: #f0f0f0;
+}
+
+[data-theme="nord"] {
+  color-scheme: light;
+  --bg: #eceff4;
+  --bg-elevated: #e5e9f0;
+  --line: rgba(46, 52, 64, 0.14);
+  --text: #2e3440;
+  --muted: #4c566a;
+  --blue: #5e81ac;
+  --blue-solid: #5e81ac;
+  --warn: #d08770;
+  --warn-bg: rgba(208, 135, 112, 0.18);
+  --warn-text: #b56a52;
+  --ok: #3f6b45;
+  --ok-bg: rgba(163, 190, 140, 0.28);
+  --ok-border: rgba(163, 190, 140, 0.55);
+  --hover: rgba(46, 52, 64, 0.06);
+  --hover-strong: rgba(46, 52, 64, 0.1);
+  --surface-soft: rgba(255, 255, 255, 0.55);
+  --surface-line: rgba(46, 52, 64, 0.1);
+  --home-bg: rgba(46, 52, 64, 0.08);
+  --home-hover: rgba(46, 52, 64, 0.12);
+  --sep: rgba(46, 52, 64, 0.14);
+  --shadow-pill: 0 8px 24px rgba(46, 52, 64, 0.12);
+  --shadow-panel: 0 12px 32px rgba(46, 52, 64, 0.12);
+  --run-bg: rgba(94, 129, 172, 0.14);
+  --run-line: rgba(94, 129, 172, 0.4);
+  --run-chip-bg: rgba(94, 129, 172, 0.16);
+  --run-chip-fg: #3b6d9a;
+  --run-chip-line: rgba(94, 129, 172, 0.4);
+  --run-row-bg: rgba(94, 129, 172, 0.1);
+  --run-row-line: rgba(94, 129, 172, 0.28);
+  --pip-idle: #7c8a9c;
+  --pip-run: #5e81ac;
+  --pip-done: #3f6b45;
+  --pip-pending: #d08770;
+  --done-bg: rgba(163, 190, 140, 0.22);
+  --done-line: rgba(63, 107, 69, 0.4);
+  --pending-bg: rgba(208, 135, 112, 0.16);
+  --pending-line: rgba(208, 135, 112, 0.55);
+  --perm-bg: rgba(46, 52, 64, 0.06);
+  --perm-line: rgba(46, 52, 64, 0.1);
+  --perm-file: #4c566a;
+  --btn-muted-bg: rgba(46, 52, 64, 0.08);
+  --btn-muted-line: rgba(46, 52, 64, 0.14);
+  --allow-fg: #eceff4;
+  --agent-head-bg: rgba(46, 52, 64, 0.06);
+  --session-rail: rgba(46, 52, 64, 0.12);
+  --wizard-pre-bg: #d8dee9;
+  --resize-grip: rgba(46, 52, 64, 0.4);
+  --chip-bg: rgba(46, 52, 64, 0.08);
+  --seg-bg: rgba(46, 52, 64, 0.08);
+  --seg-active-bg: #5e81ac;
+  --seg-active-fg: #eceff4;
+  /* Agent brand tokens (light-tuned for contrast) */
+  --agent-claude: #b55a3c;
+  --agent-codex: #2e3440;
+  --agent-grok: #3b4252;
+}
+
+:root {
+  font-family: "Segoe UI", system-ui, sans-serif;
 }
 
 * {
@@ -24,8 +134,8 @@ body,
   padding: 0;
   width: 100%;
   height: 100%;
-  /* Solid dark — Windows WebView2 often paints transparent windows as a white slab */
-  background: #1b222c !important;
+  /* Solid fill — Windows WebView2 often paints transparent windows as a white slab */
+  background: var(--bg) !important;
   overflow: hidden;
   color: var(--text);
   user-select: none;
@@ -40,8 +150,9 @@ body,
   align-items: stretch;
   justify-content: flex-start;
   padding: 4px;
-  background: #1b222c !important;
+  background: var(--bg) !important;
   border-radius: 14px;
+  color: var(--text);
 }
 
 .pill {
@@ -56,7 +167,7 @@ body,
   cursor: grab;
   max-width: 100%;
   width: 100%;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-pill);
 }
 
 .pill:active {
@@ -70,7 +181,7 @@ body,
   width: 26px;
   height: 26px;
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--home-bg);
   color: var(--muted);
   flex-shrink: 0;
   cursor: pointer;
@@ -78,7 +189,7 @@ body,
 }
 
 .pill-home:hover {
-  background: rgba(255, 255, 255, 0.12);
+  background: var(--home-hover);
   color: var(--text);
 }
 
@@ -109,7 +220,7 @@ body,
 .pill-sep {
   width: 1px;
   height: 18px;
-  background: rgba(255, 255, 255, 0.12);
+  background: var(--sep);
   flex-shrink: 0;
 }
 
@@ -127,15 +238,15 @@ body,
   gap: 5px;
   padding: 4px 8px;
   border-radius: 9px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--surface-soft);
+  border: 1px solid var(--surface-line);
   cursor: pointer;
   flex-shrink: 0;
   transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
 }
 
 .agent-cap:hover {
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--hover-strong);
 }
 
 .agent-cap .agent-icon {
@@ -143,13 +254,13 @@ body,
 }
 
 .agent-cap.claude {
-  color: #d97757;
+  color: var(--agent-claude);
 }
 .agent-cap.codex {
-  color: #e8eaed;
+  color: var(--agent-codex);
 }
 .agent-cap.grok {
-  color: #f0f0f0;
+  color: var(--agent-grok);
 }
 
 .agent-cap.idle {
@@ -158,14 +269,20 @@ body,
 
 .agent-cap.running {
   opacity: 1;
-  background: rgba(74, 158, 255, 0.12);
-  border-color: rgba(74, 158, 255, 0.42);
+  background: var(--run-bg);
+  border-color: var(--run-line);
+}
+
+.agent-cap.done {
+  opacity: 1;
+  background: var(--done-bg);
+  border-color: var(--done-line);
 }
 
 .agent-cap.pending {
   opacity: 1;
-  background: rgba(245, 197, 66, 0.16);
-  border-color: rgba(245, 197, 66, 0.6);
+  background: var(--pending-bg);
+  border-color: var(--pending-line);
 }
 
 .cap-pip {
@@ -173,18 +290,25 @@ body,
   height: 6px;
   border-radius: 50%;
   flex-shrink: 0;
-  background: #7c8a9c;
+  background: var(--pip-idle);
   opacity: 0.4;
 }
 
 .agent-cap.running .cap-pip {
-  background: #4a9eff;
+  background: var(--pip-run);
   opacity: 1;
   animation: cap-pulse 1.2s ease-in-out infinite;
 }
 
+/* Completed tasks: green breath until user opens the agent */
+.agent-cap.done .cap-pip {
+  background: var(--pip-done);
+  opacity: 1;
+  animation: cap-pulse 1.35s ease-in-out infinite;
+}
+
 .agent-cap.pending .cap-pip {
-  background: #f5c542;
+  background: var(--pip-pending);
   opacity: 1;
   animation: cap-blink 0.85s ease-in-out infinite;
 }
@@ -233,7 +357,7 @@ body,
   flex-direction: column;
   gap: 6px;
   overflow: auto;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+  box-shadow: var(--shadow-panel);
 }
 
 /* Resize grips on expanded panel (frameless transparent window) */
@@ -276,8 +400,8 @@ body,
   bottom: 4px;
   width: 9px;
   height: 9px;
-  border-right: 2px solid rgba(255, 255, 255, 0.35);
-  border-bottom: 2px solid rgba(255, 255, 255, 0.35);
+  border-right: 2px solid var(--resize-grip);
+  border-bottom: 2px solid var(--resize-grip);
   border-radius: 0 0 2px 0;
   pointer-events: none;
 }
@@ -291,7 +415,7 @@ body,
 }
 
 .row:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--hover);
 }
 
 .avatar {
@@ -317,15 +441,15 @@ body,
 }
 
 .avatar-icon .agent-icon-claude {
-  color: #d97757; /* Claude terracotta */
+  color: var(--agent-claude);
 }
 
 .avatar-icon .agent-icon-codex {
-  color: #e8eaed; /* Codex light mark on dark UI */
+  color: var(--agent-codex);
 }
 
 .avatar-icon .agent-icon-grok {
-  color: #f0f0f0; /* Grok mark */
+  color: var(--agent-grok);
 }
 
 .meta {
@@ -349,7 +473,7 @@ body,
   font-size: 10px;
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--chip-bg);
   color: var(--muted);
   flex-shrink: 0;
   font-weight: 650;
@@ -358,29 +482,29 @@ body,
 /* Running — blue (live) */
 .chip.run,
 .chip.running {
-  background: rgba(74, 158, 255, 0.16);
-  color: #8fc0ff;
-  border: 1px solid rgba(74, 158, 255, 0.45);
+  background: var(--run-chip-bg);
+  color: var(--run-chip-fg);
+  border: 1px solid var(--run-chip-line);
 }
 
 /* Done — green */
 .chip.done {
   background: var(--ok-bg);
   color: var(--ok);
-  border: 1px solid rgba(61, 214, 140, 0.4);
+  border: 1px solid var(--ok-border);
 }
 
 /* Pending — stronger yellow */
 .chip.wait {
   background: var(--warn-bg);
-  color: #ffd666;
+  color: var(--warn-text);
   border: 1px solid rgba(255, 200, 80, 0.55);
   box-shadow: 0 0 8px rgba(245, 197, 66, 0.25);
 }
 
 .row.session-row.is-running {
-  background: rgba(74, 158, 255, 0.08);
-  border: 1px solid rgba(74, 158, 255, 0.22);
+  background: var(--run-row-bg);
+  border: 1px solid var(--run-row-line);
 }
 
 .row.session-row.is-done {
@@ -391,8 +515,8 @@ body,
   margin-top: 4px;
   padding: 10px;
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.22);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: var(--perm-bg);
+  border: 1px solid var(--perm-line);
 }
 
 .perm .warn {
@@ -404,7 +528,7 @@ body,
 
 .perm .file {
   font-size: 11px;
-  color: #c5cedb;
+  color: var(--perm-file);
   margin-bottom: 10px;
   word-break: break-all;
 }
@@ -429,29 +553,85 @@ button {
 }
 
 .btn-deny {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--btn-muted-bg);
   color: var(--text);
-  border-color: rgba(255, 255, 255, 0.12);
+  border-color: var(--btn-muted-line);
 }
 
 .btn-allow {
   background: var(--blue);
-  color: #fff;
+  color: var(--allow-fg);
 }
 
 .toolbar {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
+  align-items: center;
 }
 
 .toolbar button {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--btn-muted-bg);
   border: 1px solid var(--line);
   color: var(--text);
   border-radius: 6px;
   padding: 6px 8px;
   font-size: 11px;
+}
+
+.toolbar-spacer {
+  flex: 1;
+  min-width: 4px;
+}
+
+.theme-toolbar {
+  flex-wrap: nowrap;
+  align-items: center;
+  margin-bottom: 2px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.theme-toolbar-label {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+/* Theme preference: System / Dark / Light */
+.theme-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--seg-bg);
+  border: 1px solid var(--line);
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.theme-seg button {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.theme-seg button:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.theme-seg button.active {
+  background: var(--seg-active-bg);
+  color: var(--seg-active-fg);
 }
 
 .agents-hint {
@@ -470,18 +650,18 @@ button.row.agent-row {
 }
 
 button.row.agent-row:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--hover-strong);
   border-color: var(--line);
 }
 
 .agent-head {
-  background: rgba(0, 0, 0, 0.15);
+  background: var(--agent-head-bg);
   margin-bottom: 4px;
 }
 
 .session-row {
   padding-left: 14px;
-  border-left: 2px solid rgba(255, 255, 255, 0.08);
+  border-left: 2px solid var(--session-rail);
   margin-left: 8px;
 }
 
@@ -509,13 +689,14 @@ button.row.agent-row:hover {
   margin: 0;
   max-height: 140px;
   overflow: auto;
-  background: #0a0c12;
+  background: var(--wizard-pre-bg);
   border-radius: 8px;
   padding: 8px;
   font-size: 10px;
   border: 1px solid var(--line);
   white-space: pre-wrap;
   word-break: break-all;
+  color: var(--text);
 }
 
 .wizard .msg {
