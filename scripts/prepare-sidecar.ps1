@@ -12,6 +12,18 @@ $triple = (& rustc -vV | Select-String "^host:").ToString().Split(":", 2)[1].Tri
 $source = Join-Path $repoRoot ("target\{0}\bondsmiths-hooks.exe" -f $Profile)
 $destination = Join-Path $repoRoot ("apps\tauri\src-tauri\bondsmiths-hooks-{0}.exe" -f $triple)
 
+function Get-Sha256([string]$Path) {
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return [BitConverter]::ToString(
+            $sha256.ComputeHash([System.IO.File]::ReadAllBytes($Path))
+        ).Replace("-", "")
+    }
+    finally {
+        $sha256.Dispose()
+    }
+}
+
 if (-not (Test-Path -LiteralPath $source)) {
     throw "Hooks build did not produce $source"
 }
@@ -21,8 +33,8 @@ New-Item -ItemType Directory -Path $destinationDir -Force | Out-Null
 $temporary = "$destination.tmp-$([Guid]::NewGuid().ToString('N'))"
 try {
     Copy-Item -LiteralPath $source -Destination $temporary -Force
-    $sourceHash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
-    $temporaryHash = (Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash
+    $sourceHash = Get-Sha256 $source
+    $temporaryHash = Get-Sha256 $temporary
     if ($sourceHash -ne $temporaryHash) {
         throw "Sidecar staging hash mismatch: source=$sourceHash temporary=$temporaryHash"
     }
@@ -30,7 +42,7 @@ try {
         Remove-Item -LiteralPath $destination -Force
     }
     Move-Item -LiteralPath $temporary -Destination $destination -Force
-    $destinationHash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash
+    $destinationHash = Get-Sha256 $destination
     if ($sourceHash -ne $destinationHash) {
         throw "Sidecar destination hash mismatch: source=$sourceHash destination=$destinationHash"
     }

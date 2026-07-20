@@ -13,7 +13,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "tsx --test src/**/*.test.ts",
+    "test": "powershell -NoProfile -ExecutionPolicy Bypass -File ../../scripts/run-tests.ps1 -Workspace protocol",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "devDependencies": {
