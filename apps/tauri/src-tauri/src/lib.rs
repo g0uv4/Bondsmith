@@ -4,6 +4,7 @@ mod bridge;
 mod install;
 mod scan;
 mod state;
+mod usage;
 mod window_geom;
 
 use bondsmiths_protocol::{AppSnapshot, DecisionKind, Source};
@@ -23,7 +24,7 @@ use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewWindow, WindowEvent,
 };
 
-const COLLAPSED_W: f64 = 300.0;
+const COLLAPSED_W: f64 = 360.0;
 const COLLAPSED_H: f64 = 52.0;
 const EXPANDED_DEFAULT_W: f64 = 440.0;
 const EXPANDED_DEFAULT_H: f64 = 520.0;
@@ -404,6 +405,11 @@ fn get_theme_pref(flags: State<'_, Arc<UiFlags>>) -> String {
 }
 
 #[tauri::command]
+fn get_usage_snapshot() -> usage::UsageSnapshot {
+    usage::get_usage_snapshot()
+}
+
+#[tauri::command]
 fn set_theme_pref(flags: State<'_, Arc<UiFlags>>, theme: String) -> String {
     let next = normalize_theme_pref(&theme);
     *flags.theme.lock() = next.clone();
@@ -481,6 +487,7 @@ pub fn run() {
             needs_onboarding,
             get_theme_pref,
             set_theme_pref,
+            get_usage_snapshot,
             reset_window_position,
         ])
         .setup(move |app| {

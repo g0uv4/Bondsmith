@@ -57,3 +57,24 @@ export interface ApplyResult {
   path: string;
   error?: string;
 }
+
+export type UsageStatus = "ok" | "unknown" | "error" | "unsupported";
+
+export interface UsageWindow {
+  label: string;
+  remaining_pct: number;
+  resets_at?: string | null;
+}
+
+export interface AgentUsage {
+  source: Source;
+  status: UsageStatus;
+  primary_pct?: number | null;
+  windows: UsageWindow[];
+  detail?: string | null;
+  fetched_at: number;
+}
+
+export interface UsageSnapshot {
+  agents: AgentUsage[];
+}
