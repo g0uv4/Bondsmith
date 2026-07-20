@@ -17,12 +17,14 @@ import {
   type ThemePreference,
 } from "./theme";
 import type {
+  AgentUsage,
   AppSnapshot,
   ApplyResult,
   DetectResult,
   PendingDecisionView,
   PreviewResult,
   Session,
+  UsageSnapshot,
 } from "./types";
 import "./styles/fluent.css";
 
@@ -72,6 +74,7 @@ export default function App() {
     codex: 0,
     grok: 0,
   });
+  const [usageByAgent, setUsageByAgent] = useState<Partial<Record<AgentId, AgentUsage>>>({});
 
   const resolvedTheme = useMemo(
     () => resolveTheme(themePref, systemDark),
@@ -85,10 +88,26 @@ export default function App() {
       resolvedTheme === "nord" ? "light" : "dark";
   }, [resolvedTheme]);
 
+  const loadUsage = useCallback(() => {
+    void invoke<UsageSnapshot>("get_usage_snapshot")
+      .then((snap) => {
+        const next: Partial<Record<AgentId, AgentUsage>> = {};
+        for (const a of snap.agents ?? []) {
+          if (a.source === "claude" || a.source === "codex" || a.source === "grok") {
+            next[a.source] = a;
+          }
+        }
+        setUsageByAgent(next);
+      })
+      .catch(() => undefined);
+  }, []);
+
   useEffect(() => {
     void invoke<AppSnapshot>("get_snapshot").then(setSnapshot).catch(() => undefined);
     void invoke<boolean>("get_expanded").then(setExpanded).catch(() => undefined);
     void invoke<DetectResult>("detect_agents").then(setDetect).catch(() => undefined);
+    loadUsage();
+    const usageTimer = window.setInterval(loadUsage, 90_000);
     void invoke<string>("get_theme_pref")
       .then((t) => setThemePref(normalizeThemePreference(t)))
       .catch(() => undefined);
@@ -127,9 +146,10 @@ export default function App() {
     }
 
     return () => {
+      window.clearInterval(usageTimer);
       for (const u of unsubs) u();
     };
-  }, []);
+  }, [loadUsage]);
 
   const setThemePreference = useCallback((next: ThemePreference) => {
     setThemePref(next);
@@ -377,7 +397,36 @@ export default function App() {
         <span className="agent-caps" aria-label="Agent status">
           {AGENTS.map((id) => {
             const st = agentDotState(id);
-            const label = `${agentLabel(id)}: ${pipStateLabel(st)}`;
+            const usage = usageByAgent[id];
+            const pct =
+              usage?.primary_pct != null && Number.isFinite(usage.primary_pct)
+                ? Math.round(usage.primary_pct)
+                : null;
+            const usageText = pct != null ? `${pct}%` : "—";
+            const usageTitle = (() => {
+              if (!usage || usage.status === "unknown") {
+                return `${agentLabel(id)}: usage unknown`;
+              }
+              if (usage.status === "unsupported") {
+                return `${agentLabel(id)}: usage unavailable`;
+              }
+              if (usage.status === "error") {
+                return `${agentLabel(id)}: usage error`;
+              }
+              const parts = (usage.windows ?? []).map(
+                (w) => `${w.label} ${Math.round(w.remaining_pct)}% left`,
+              );
+              return `${agentLabel(id)} remaining: ${parts.join(" · ") || usageText}`;
+            })();
+            const label = `${agentLabel(id)}: ${pipStateLabel(st)}; ${usageTitle}`;
+            const usageClass =
+              pct == null
+                ? "unknown"
+                : pct <= 0
+                  ? "empty"
+                  : pct < 20
+                    ? "low"
+                    : "";
             return (
               <span
                 key={id}
@@ -398,6 +447,9 @@ export default function App() {
                 }}
               >
                 <AgentIcon id={id} size={15} />
+                <span className={`cap-usage ${usageClass}`} title={usageTitle}>
+                  {usageText}
+                </span>
                 <span className="cap-pip" aria-hidden />
               </span>
             );
