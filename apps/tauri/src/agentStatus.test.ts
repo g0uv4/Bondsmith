@@ -67,9 +67,10 @@ describe("resolveAgentPipState", () => {
 });
 
 describe("ackDoneAt", () => {
-  it("takes max of now and maxDoneAt", () => {
-    assert.equal(ackDoneAt(100, 50), 100);
-    assert.equal(ackDoneAt(50, 100), 100);
+  it("acks only current maxDoneAt, not wall clock", () => {
+    assert.equal(ackDoneAt(100, 999), 100);
+    assert.equal(ackDoneAt(0, 999), 0);
+    assert.equal(ackDoneAt(50), 50);
   });
 });
 

@@ -34,11 +34,13 @@ export function resolveAgentPipState(opts: {
   return "idle";
 }
 
-/** Ack timestamp so current done sessions no longer light green. */
-export function ackDoneAt(maxDoneAt: number, nowSec: number): number {
-  const now = Number.isFinite(nowSec) ? nowSec : 0;
-  const done = Number.isFinite(maxDoneAt) ? maxDoneAt : 0;
-  return Math.max(now, done);
+/**
+ * Ack only completions already visible (maxDoneAt), not wall-clock now.
+ * Using Date.now() would suppress a later "done" whose updated_at is older
+ * than open-time (scan keeps last file mtime; idle→done can share that stamp).
+ */
+export function ackDoneAt(maxDoneAt: number, _nowSec?: number): number {
+  return Number.isFinite(maxDoneAt) && maxDoneAt > 0 ? maxDoneAt : 0;
 }
 
 export function pipStateLabel(st: PipState): string {
