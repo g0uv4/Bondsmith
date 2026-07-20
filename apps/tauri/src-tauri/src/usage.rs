@@ -113,14 +113,10 @@ fn err(source: &str, detail: &str) -> AgentUsage {
 
 /// Claude OAuth usage JSON → AgentUsage.
 pub fn parse_claude_usage_json(body: &str) -> Result<AgentUsage, String> {
-    let v: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("json: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("json: {e}"))?;
     let mut windows = Vec::new();
 
-    if let Some(util) = v
-        .pointer("/five_hour/utilization")
-        .and_then(|x| x.as_f64())
-    {
+    if let Some(util) = v.pointer("/five_hour/utilization").and_then(|x| x.as_f64()) {
         let resets = v
             .pointer("/five_hour/resets_at")
             .and_then(|x| x.as_str())
@@ -131,10 +127,7 @@ pub fn parse_claude_usage_json(body: &str) -> Result<AgentUsage, String> {
             resets_at: resets,
         });
     }
-    if let Some(util) = v
-        .pointer("/seven_day/utilization")
-        .and_then(|x| x.as_f64())
-    {
+    if let Some(util) = v.pointer("/seven_day/utilization").and_then(|x| x.as_f64()) {
         let resets = v
             .pointer("/seven_day/resets_at")
             .and_then(|x| x.as_str())
@@ -168,8 +161,7 @@ pub fn parse_claude_usage_json(body: &str) -> Result<AgentUsage, String> {
 
 /// Codex ChatGPT `wham/usage` JSON → AgentUsage.
 pub fn parse_codex_wham_usage_json(body: &str) -> Result<AgentUsage, String> {
-    let v: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("json: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("json: {e}"))?;
     let mut windows = Vec::new();
 
     if let Some(used) = v
