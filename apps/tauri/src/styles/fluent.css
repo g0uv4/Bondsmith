@@ -232,10 +232,14 @@ body,
   min-width: 0;
 }
 
+/* Fixed chrome so dual usage / multi-pip cannot resize each capsule differently. */
 .agent-cap {
   display: flex;
   align-items: center;
   gap: 5px;
+  box-sizing: border-box;
+  height: 32px;
+  min-width: 78px;
   padding: 4px 8px;
   border-radius: 9px;
   background: var(--surface-soft);
@@ -251,18 +255,63 @@ body,
 
 .agent-cap .agent-icon {
   display: block;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
 }
 
+/* Fixed slot height matches Claude dual; single-value agents center the number. */
 .cap-usage {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 2.4em;
+  height: 20px;
   font-size: 9.5px;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--muted);
   line-height: 1;
-  min-width: 1.6em;
-  text-align: center;
+  text-align: right;
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
+}
+
+.cap-usage.dual {
+  gap: 1px;
+  justify-content: center;
+}
+
+.cap-usage.single {
+  justify-content: center;
+  align-items: flex-end;
+}
+
+.cap-usage-session {
+  display: block;
+  height: 10px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 10px;
+}
+
+.cap-usage-week {
+  display: block;
+  height: 9px;
+  font-size: 8px;
+  font-weight: 650;
+  line-height: 9px;
+  opacity: 0.88;
+  letter-spacing: -0.01em;
+}
+
+.cap-usage-single {
+  display: block;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .cap-usage.low {
@@ -277,6 +326,10 @@ body,
   color: var(--muted);
   opacity: 0.85;
   font-weight: 650;
+}
+
+.usage-detail {
+  font-variant-numeric: tabular-nums;
 }
 
 .agent-cap.claude {
@@ -311,6 +364,47 @@ body,
   border-color: var(--pending-line);
 }
 
+/* Fixed pip well: same footprint whether 1 or 3+ lights (matches Claude height).
+   Extra left inset so the leftmost glow is not clipped by the well / capsule edge. */
+.cap-pips {
+  display: grid;
+  grid-template-columns: repeat(3, 6px);
+  grid-auto-rows: 6px;
+  align-content: center;
+  justify-content: center;
+  align-items: center;
+  justify-items: center;
+  gap: 2px;
+  box-sizing: border-box;
+  width: 26px;
+  height: 20px;
+  padding-left: 3px;
+  margin-left: 1px;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+/* >3 pips: pack into 2 rows inside the same well */
+.cap-pips.cols-4,
+.cap-pips.many {
+  grid-template-columns: repeat(4, 5px);
+  grid-auto-rows: 5px;
+  gap: 1px;
+  width: 27px;
+  padding-left: 3px;
+}
+
+.cap-pip-overflow {
+  color: var(--muted);
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  width: 1.2em;
+  text-align: left;
+}
+
 .cap-pip {
   width: 6px;
   height: 6px;
@@ -320,32 +414,60 @@ body,
   opacity: 0.4;
 }
 
-.agent-cap.running .cap-pip {
+.cap-pips.cols-4 .cap-pip,
+.cap-pips.many .cap-pip {
+  width: 5px;
+  height: 5px;
+}
+
+/* Color/animation is per pip, not inherited from agent aggregate state.
+   Breath uses opacity + soft glow (no scale) so edge pips are never clipped. */
+.cap-pip.running {
   background: var(--pip-run);
   opacity: 1;
-  animation: cap-pulse 1.2s ease-in-out infinite;
+  animation: cap-pulse-run 1.2s ease-in-out infinite;
 }
 
 /* Completed tasks: green breath until user opens the agent */
-.agent-cap.done .cap-pip {
+.cap-pip.done {
   background: var(--pip-done);
   opacity: 1;
-  animation: cap-pulse 1.35s ease-in-out infinite;
+  animation: cap-pulse-done 1.35s ease-in-out infinite;
 }
 
-.agent-cap.pending .cap-pip {
+.cap-pip.pending {
   background: var(--pip-pending);
   opacity: 1;
   animation: cap-blink 0.85s ease-in-out infinite;
 }
 
-@keyframes cap-pulse {
+.cap-pip.idle {
+  background: var(--pip-idle);
+  opacity: 0.4;
+}
+
+/* Soft pulse: dim ↔ bright + glow. Dot size stays fixed. */
+@keyframes cap-pulse-run {
   0%,
   100% {
-    transform: scale(1);
+    opacity: 0.7;
+    box-shadow: 0 0 0 0 transparent;
   }
   50% {
-    transform: scale(1.5);
+    opacity: 1;
+    box-shadow: 0 0 4px 1px var(--pip-run);
+  }
+}
+
+@keyframes cap-pulse-done {
+  0%,
+  100% {
+    opacity: 0.7;
+    box-shadow: 0 0 0 0 transparent;
+  }
+  50% {
+    opacity: 1;
+    box-shadow: 0 0 4px 1px var(--pip-done);
   }
 }
 
