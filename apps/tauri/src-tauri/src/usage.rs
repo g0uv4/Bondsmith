@@ -257,9 +257,7 @@ pub fn parse_codex_wham_usage_json(body: &str) -> Result<AgentUsage, String> {
 /// Grok Build `cli-chat-proxy .../v1/billing` JSON → AgentUsage (monthly pool).
 pub fn parse_grok_billing_json(body: &str) -> Result<AgentUsage, String> {
     let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("json: {e}"))?;
-    let cfg = v
-        .get("config")
-        .ok_or_else(|| "no config".to_string())?;
+    let cfg = v.get("config").ok_or_else(|| "no config".to_string())?;
 
     let limit = cfg
         .pointer("/monthlyLimit/val")
@@ -427,7 +425,9 @@ fn refresh_claude_access_token(home: &Path, refresh_token: &str) -> Result<Strin
         .send_string(&body)
         .map_err(|e| format!("refresh http: {e}"))?;
     let status = resp.status();
-    let text = resp.into_string().map_err(|e| format!("refresh body: {e}"))?;
+    let text = resp
+        .into_string()
+        .map_err(|e| format!("refresh body: {e}"))?;
     if !(200..300).contains(&status) {
         // Never include body text — may echo tokens.
         return Err(format!("refresh status {status}"));
@@ -539,7 +539,9 @@ fn probe_claude(home: &Path) -> AgentUsage {
     };
 
     match fetch_claude_usage_body(&token) {
-        HttpOutcome::Ok(body) => parse_claude_usage_json(&body).unwrap_or_else(|e| err("claude", &e)),
+        HttpOutcome::Ok(body) => {
+            parse_claude_usage_json(&body).unwrap_or_else(|e| err("claude", &e))
+        }
         HttpOutcome::Status(401) | HttpOutcome::Status(403) => {
             // Access token rejected — force one refresh attempt.
             let Some(oauth) = claude_oauth(home) else {
@@ -600,9 +602,7 @@ fn probe_grok(home: &Path) -> AgentUsage {
             ("Authorization", auth.as_str()),
         ],
     ) {
-        HttpOutcome::Ok(body) => {
-            parse_grok_billing_json(&body).unwrap_or_else(|e| err("grok", &e))
-        }
+        HttpOutcome::Ok(body) => parse_grok_billing_json(&body).unwrap_or_else(|e| err("grok", &e)),
         HttpOutcome::Status(401) | HttpOutcome::Status(403) => {
             err("grok", "auth expired; re-login via Grok Build (`grok`)")
         }
