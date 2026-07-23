@@ -7,6 +7,72 @@ export type SessionLike = {
   updated_at: number;
 };
 
+export type SessionPipLike = SessionLike & {
+  session_id: string;
+};
+
+export type SessionPip = {
+  sessionId: string;
+  state: Exclude<PipState, "idle">;
+  updatedAt: number;
+};
+
+/**
+ * One status pip per active or unacknowledged session.
+ *
+ * Order by session_id (not updated_at) so a status change does not shuffle
+ * visual slots — e.g. running/done/running stays blue-green-blue.
+ */
+export function buildSessionPips(
+  sessions: SessionPipLike[],
+  ackedAt: number,
+): SessionPip[] {
+  const pips: SessionPip[] = [];
+
+  for (const session of sessions) {
+    let state: SessionPip["state"] | null = null;
+
+    if (session.status === "waiting") {
+      state = "pending";
+    } else if (session.status === "running") {
+      state = "running";
+    } else if (
+      session.status === "done" &&
+      Number.isFinite(session.updated_at) &&
+      session.updated_at > ackedAt
+    ) {
+      state = "done";
+    }
+
+    if (!state) continue;
+
+    pips.push({
+      sessionId: session.session_id,
+      state,
+      updatedAt: session.updated_at,
+    });
+  }
+
+  return pips.sort((a, b) => {
+    if (a.sessionId < b.sessionId) return -1;
+    if (a.sessionId > b.sessionId) return 1;
+    return 0;
+  });
+}
+
+/** Accessible/title summary for a group of per-session pips. */
+export function sessionPipSummary(pips: SessionPip[]): string {
+  if (pips.length === 0) return "Idle";
+
+  const states: SessionPip["state"][] = ["pending", "running", "done"];
+  const parts = states.flatMap((state) => {
+    const count = pips.filter((pip) => pip.state === state).length;
+    return count > 0 ? [`${count} ${pipStateLabel(state)}`] : [];
+  });
+  const noun = pips.length === 1 ? "session" : "sessions";
+  return `${pips.length} ${noun}: ${parts.join(", ")}`;
+}
+
 /** Latest done session timestamp (unix seconds), or 0 if none. */
 export function maxDoneUpdatedAt(sessions: SessionLike[]): number {
   let max = 0;

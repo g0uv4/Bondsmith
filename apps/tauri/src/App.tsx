@@ -5,9 +5,11 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AgentIcon } from "./AgentIcons";
 import {
   ackDoneAt,
+  buildSessionPips,
   maxDoneUpdatedAt,
   pipStateLabel,
   resolveAgentPipState,
+  sessionPipSummary,
   type PipState,
 } from "./agentStatus";
 import {
@@ -32,6 +34,9 @@ type WizardStep = "hidden" | "welcome" | "agents" | "preview" | "done";
 type AgentId = "claude" | "codex" | "grok";
 
 const AGENTS: AgentId[] = ["claude", "codex", "grok"];
+/** Max pips drawn on the island; overflow shows +N. */
+const MAX_VISIBLE_SESSION_PIPS = 8;
+const MAX_SESSION_PIP_COLUMNS = 4;
 const THEME_OPTIONS: { id: ThemePreference; label: string; title: string }[] = [
   { id: "system", label: "System", title: "Follow Windows light/dark" },
   { id: "dark", label: "Dark", title: "Midnight Fluent" },
@@ -42,6 +47,87 @@ function agentLabel(a: string) {
   if (a === "claude") return "Claude";
   if (a === "codex") return "Codex";
   return "Grok Build";
+}
+
+/** Session window labels (Claude 5h / Codex ~5h). */
+const SESSION_USAGE_LABELS = new Set(["5h"]);
+/** Longer pool labels (Claude 7d / Codex weekly / Grok monthly). */
+const WEEK_USAGE_LABELS = new Set(["7d", "weekly", "30d", "mo", "month"]);
+
+function usageWindowPct(
+  usage: AgentUsage | undefined,
+  labels: Set<string>,
+): number | null {
+  const w = usage?.windows?.find((x) => labels.has(x.label));
+  if (w != null && Number.isFinite(w.remaining_pct)) {
+    return Math.round(w.remaining_pct);
+  }
+  return null;
+}
+
+function usageTitleFor(usage: AgentUsage | undefined, id: AgentId): string {
+  if (!usage || usage.status === "unknown") {
+    return `${agentLabel(id)}: usage unknown`;
+  }
+  if (usage.status === "unsupported") {
+    return `${agentLabel(id)}: usage unavailable`;
+  }
+  if (usage.status === "error") {
+    const detail = usage.detail ? ` (${usage.detail})` : "";
+    return `${agentLabel(id)}: usage error${detail}`;
+  }
+  const parts = (usage.windows ?? []).map((w) => {
+    const left = Math.round(w.remaining_pct);
+    if (w.label === "7d" || w.label === "weekly") return `週 ${left}% 剩餘`;
+    if (w.label === "5h") return `5h ${left}% 剩餘`;
+    if (w.label === "30d" || w.label === "mo" || w.label === "month") {
+      return `月 ${left}% 剩餘`;
+    }
+    return `${w.label} ${left}% left`;
+  });
+  if (parts.length === 0) {
+    const pct =
+      usage.primary_pct != null && Number.isFinite(usage.primary_pct)
+        ? Math.round(usage.primary_pct)
+        : null;
+    return pct != null
+      ? `${agentLabel(id)} remaining: ${pct}%`
+      : `${agentLabel(id)}: usage unknown`;
+  }
+  return `${agentLabel(id)} 剩餘：${parts.join(" · ")}`;
+}
+
+/** Compact pill text: "1%·63%" = session · week when both exist. */
+function usageCompactText(usage: AgentUsage | undefined): {
+  text: string;
+  sessionPct: number | null;
+  weekPct: number | null;
+  warnPct: number | null;
+} {
+  const sessionPct = usageWindowPct(usage, SESSION_USAGE_LABELS);
+  const weekPct = usageWindowPct(usage, WEEK_USAGE_LABELS);
+  const primary =
+    usage?.primary_pct != null && Number.isFinite(usage.primary_pct)
+      ? Math.round(usage.primary_pct)
+      : null;
+
+  let text = "—";
+  if (sessionPct != null && weekPct != null) {
+    // Compact dual: session · longer-pool (no letter prefixes).
+    text = `${sessionPct}·${weekPct}%`;
+  } else if (sessionPct != null) {
+    text = `${sessionPct}%`;
+  } else if (weekPct != null) {
+    text = `${weekPct}%`;
+  } else if (primary != null) {
+    text = `${primary}%`;
+  }
+
+  const candidates = [sessionPct, weekPct, primary].filter(
+    (n): n is number => n != null,
+  );
+  const warnPct = candidates.length ? Math.min(...candidates) : null;
+  return { text, sessionPct, weekPct, warnPct };
 }
 
 function statusLabel(s: Session) {
@@ -107,7 +193,8 @@ export default function App() {
     void invoke<boolean>("get_expanded").then(setExpanded).catch(() => undefined);
     void invoke<DetectResult>("detect_agents").then(setDetect).catch(() => undefined);
     loadUsage();
-    const usageTimer = window.setInterval(loadUsage, 90_000);
+    // Match Rust CACHE_TTL (180s). Polling faster hits Anthropic's 429 bucket.
+    const usageTimer = window.setInterval(loadUsage, 180_000);
     void invoke<string>("get_theme_pref")
       .then((t) => setThemePref(normalizeThemePreference(t)))
       .catch(() => undefined);
@@ -236,6 +323,8 @@ export default function App() {
       const installed = !!(det && det.installed);
       return {
         id,
+        /** Full set for per-session pips (stable order handled in buildSessionPips). */
+        pipSessions: own,
         sessions: own
           .slice()
           .sort((a, b) => b.updated_at - a.updated_at)
@@ -397,36 +486,62 @@ export default function App() {
         <span className="agent-caps" aria-label="Agent status">
           {AGENTS.map((id) => {
             const st = agentDotState(id);
+            const row = agentRows.find((candidate) => candidate.id === id);
+            const sessionPips = buildSessionPips(
+              row?.pipSessions ?? [],
+              doneAckAt[id] ?? 0,
+            );
+            const visibleSessionPips = sessionPips.slice(
+              0,
+              MAX_VISIBLE_SESSION_PIPS,
+            );
+            const overflowN = sessionPips.length - visibleSessionPips.length;
+            // Idle / no sessions: keep one aggregate pip so the capsule still has a status light.
+            const pipItems =
+              visibleSessionPips.length > 0
+                ? visibleSessionPips
+                : [
+                    {
+                      sessionId: `${id}:aggregate`,
+                      state: st,
+                      updatedAt: 0,
+                    },
+                  ];
+            const pipColumns = Math.min(
+              pipItems.length,
+              MAX_SESSION_PIP_COLUMNS,
+            );
             const usage = usageByAgent[id];
-            const pct =
-              usage?.primary_pct != null && Number.isFinite(usage.primary_pct)
-                ? Math.round(usage.primary_pct)
-                : null;
-            const usageText = pct != null ? `${pct}%` : "—";
-            const usageTitle = (() => {
-              if (!usage || usage.status === "unknown") {
-                return `${agentLabel(id)}: usage unknown`;
-              }
-              if (usage.status === "unsupported") {
-                return `${agentLabel(id)}: usage unavailable`;
-              }
-              if (usage.status === "error") {
-                return `${agentLabel(id)}: usage error`;
-              }
-              const parts = (usage.windows ?? []).map(
-                (w) => `${w.label} ${Math.round(w.remaining_pct)}% left`,
-              );
-              return `${agentLabel(id)} remaining: ${parts.join(" · ") || usageText}`;
-            })();
-            const label = `${agentLabel(id)}: ${pipStateLabel(st)}; ${usageTitle}`;
+            const { text: usageText, sessionPct, weekPct, warnPct } =
+              usageCompactText(usage);
+            const usageTitle = usageTitleFor(usage, id);
+            const statusTitle =
+              sessionPips.length > 0
+                ? sessionPipSummary(sessionPips)
+                : pipStateLabel(st);
+            const label = `${agentLabel(id)}: ${statusTitle}; ${usageTitle}`;
             const usageClass =
-              pct == null
+              warnPct == null
                 ? "unknown"
-                : pct <= 0
+                : warnPct <= 0
                   ? "empty"
-                  : pct < 20
+                  : warnPct < 20
                     ? "low"
                     : "";
+            // Dual (5h + longer pool) stacks; single value (Codex/Grok) is centered.
+            const isDualUsage = sessionPct != null && weekPct != null;
+            const usageTop = isDualUsage
+              ? `${sessionPct}%`
+              : sessionPct != null
+                ? `${sessionPct}%`
+                : weekPct != null
+                  ? `${weekPct}%`
+                  : usageText;
+            const usageBottom = isDualUsage ? `${weekPct}%` : null;
+            const pipsClass =
+              pipItems.length > 3
+                ? "cap-pips many"
+                : `cap-pips cols-${Math.min(pipColumns, 3)}`;
             return (
               <span
                 key={id}
@@ -447,10 +562,32 @@ export default function App() {
                 }}
               >
                 <AgentIcon id={id} size={15} />
-                <span className={`cap-usage ${usageClass}`} title={usageTitle}>
-                  {usageText}
+                <span
+                  className={`cap-usage ${usageClass}${isDualUsage ? " dual" : " single"}`}
+                  title={usageTitle}
+                >
+                  {isDualUsage ? (
+                    <>
+                      <span className="cap-usage-session">{usageTop}</span>
+                      <span className="cap-usage-week">{usageBottom}</span>
+                    </>
+                  ) : (
+                    <span className="cap-usage-single">{usageTop}</span>
+                  )}
                 </span>
-                <span className="cap-pip" aria-hidden />
+                <span className={pipsClass} aria-hidden>
+                  {pipItems.map((pip) => (
+                    <span
+                      key={pip.sessionId}
+                      className={`cap-pip ${pip.state}`}
+                    />
+                  ))}
+                </span>
+                {overflowN > 0 && (
+                  <span className="cap-pip-overflow" aria-hidden>
+                    +{overflowN}
+                  </span>
+                )}
               </span>
             );
           })}
@@ -644,6 +781,32 @@ export default function App() {
                 </span>
                 <div className="meta">
                   <div className="t">{agentLabel(openRow.id)}</div>
+                  <div className="s usage-detail" title={usageTitleFor(usageByAgent[openRow.id], openRow.id)}>
+                    {(() => {
+                      const u = usageByAgent[openRow.id];
+                      if (!u || u.status === "unsupported") return "Usage unavailable";
+                      if (u.status === "unknown") return "Usage unknown";
+                      if (u.status === "error") return "Usage error — hover for detail";
+                      const sessionPct = usageWindowPct(u, SESSION_USAGE_LABELS);
+                      const weekPct = usageWindowPct(u, WEEK_USAGE_LABELS);
+                      const bits: string[] = [];
+                      if (sessionPct != null) bits.push(`5h ${sessionPct}% left`);
+                      if (weekPct != null) {
+                        const longLabel =
+                          openRow.id === "grok" ||
+                          (u.windows ?? []).some((w) =>
+                            ["30d", "mo", "month"].includes(w.label),
+                          )
+                            ? "月"
+                            : "週";
+                        bits.push(`${longLabel} ${weekPct}% left`);
+                      }
+                      if (bits.length === 0 && u.primary_pct != null) {
+                        bits.push(`${Math.round(u.primary_pct)}% left`);
+                      }
+                      return bits.length ? bits.join(" · ") : "No usage windows";
+                    })()}
+                  </div>
                 </div>
               </div>
 
@@ -749,6 +912,25 @@ export default function App() {
                   </span>
                   <div className="meta">
                     <div className="t">{agentLabel(a.id)}</div>
+                    <div className="s">
+                      {(() => {
+                        const u = usageByAgent[a.id];
+                        const { sessionPct, weekPct } = usageCompactText(u);
+                        const longLabel =
+                          a.id === "grok" ||
+                          (u?.windows ?? []).some((w) =>
+                            ["30d", "mo", "month"].includes(w.label),
+                          )
+                            ? "月"
+                            : "週";
+                        if (sessionPct != null && weekPct != null) {
+                          return `5h ${sessionPct}% · ${longLabel} ${weekPct}%`;
+                        }
+                        if (sessionPct != null) return `5h ${sessionPct}% left`;
+                        if (weekPct != null) return `${longLabel} ${weekPct}% left`;
+                        return usageTitleFor(u, a.id);
+                      })()}
+                    </div>
                   </div>
                   {a.waitN > 0 ? (
                     <span className="chip wait">{a.waitN} Pending</span>

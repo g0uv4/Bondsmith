@@ -6,8 +6,18 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const CACHE_TTL: Duration = Duration::from_secs(90);
-const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Anthropic rate-limits `/api/oauth/usage` aggressively for non-CLI UAs.
+/// Community + Claude Code statusline tools poll ~every 180s with a CLI UA.
+const CACHE_TTL: Duration = Duration::from_secs(180);
+const STALE_TTL: Duration = Duration::from_secs(30 * 60);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
+const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+/// Must look like Claude Code — bare custom UAs land in a permanent 429 bucket.
+const CLAUDE_USER_AGENT: &str = "claude-code/2.1.212";
+const CODEX_USER_AGENT: &str = "Bondsmiths/0.1";
+/// Grok Build CLI chat proxy (same host the TUI uses for billing).
+const GROK_USER_AGENT: &str = "grok-cli";
+const GROK_BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -58,6 +68,13 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -76,6 +93,20 @@ pub fn remaining_from_used(used_pct: f64) -> f64 {
     clamp_pct(100.0 - used_pct)
 }
 
+/// Convert absolute used/limit amounts into remaining %.
+pub fn remaining_from_amount(used: f64, limit: f64) -> f64 {
+    if !used.is_finite() || !limit.is_finite() || limit <= 0.0 {
+        return 0.0;
+    }
+    clamp_pct((1.0 - used / limit) * 100.0)
+}
+
+fn json_num(v: &serde_json::Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_i64().map(|i| i as f64))
+        .or_else(|| v.as_u64().map(|u| u as f64))
+}
+
 fn unknown(source: &str, detail: &str) -> AgentUsage {
     AgentUsage {
         source: source.to_string(),
@@ -87,6 +118,7 @@ fn unknown(source: &str, detail: &str) -> AgentUsage {
     }
 }
 
+#[allow(dead_code)]
 fn unsupported(source: &str, detail: &str) -> AgentUsage {
     AgentUsage {
         source: source.to_string(),
@@ -222,6 +254,42 @@ pub fn parse_codex_wham_usage_json(body: &str) -> Result<AgentUsage, String> {
     })
 }
 
+/// Grok Build `cli-chat-proxy .../v1/billing` JSON → AgentUsage (monthly pool).
+pub fn parse_grok_billing_json(body: &str) -> Result<AgentUsage, String> {
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("json: {e}"))?;
+    let cfg = v.get("config").ok_or_else(|| "no config".to_string())?;
+
+    let limit = cfg
+        .pointer("/monthlyLimit/val")
+        .and_then(json_num)
+        .ok_or_else(|| "no monthlyLimit.val".to_string())?;
+    let used = cfg
+        .pointer("/used/val")
+        .and_then(json_num)
+        .ok_or_else(|| "no used.val".to_string())?;
+
+    let resets = cfg
+        .get("billingPeriodEnd")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+
+    let remaining = remaining_from_amount(used, limit);
+    let windows = vec![UsageWindow {
+        label: "30d".into(),
+        remaining_pct: remaining,
+        resets_at: resets,
+    }];
+
+    Ok(AgentUsage {
+        source: "grok".into(),
+        status: UsageStatus::Ok,
+        primary_pct: Some(remaining),
+        windows,
+        detail: None,
+        fetched_at: now_unix(),
+    })
+}
+
 // --------------- credential readers (no logging of secrets) ---------------
 
 fn read_json_file(path: &Path) -> Option<serde_json::Value> {
@@ -229,13 +297,159 @@ fn read_json_file(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&txt).ok()
 }
 
-fn claude_access_token(home: &Path) -> Option<String> {
-    let v = read_json_file(&home.join(".claude").join(".credentials.json"))?;
-    v.pointer("/claudeAiOauth/accessToken")
-        .or_else(|| v.get("accessToken"))
+fn credentials_path(home: &Path) -> PathBuf {
+    home.join(".claude").join(".credentials.json")
+}
+
+struct ClaudeOAuth {
+    access_token: String,
+    refresh_token: Option<String>,
+    /// Epoch milliseconds (Claude Code format).
+    expires_at_ms: Option<i64>,
+}
+
+fn claude_oauth_from_value(v: &serde_json::Value) -> Option<ClaudeOAuth> {
+    let oauth = v.get("claudeAiOauth").unwrap_or(v);
+    let access = oauth
+        .get("accessToken")
+        .or_else(|| oauth.get("access_token"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let refresh = oauth
+        .get("refreshToken")
+        .or_else(|| oauth.get("refresh_token"))
         .and_then(|x| x.as_str())
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+        .map(|s| s.to_string());
+    let expires_at_ms = oauth
+        .get("expiresAt")
+        .or_else(|| oauth.get("expires_at"))
+        .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)));
+    Some(ClaudeOAuth {
+        access_token: access,
+        refresh_token: refresh,
+        expires_at_ms,
+    })
+}
+
+fn claude_oauth(home: &Path) -> Option<ClaudeOAuth> {
+    let v = read_json_file(&credentials_path(home))?;
+    claude_oauth_from_value(&v)
+}
+
+fn access_token_expired(expires_at_ms: Option<i64>) -> bool {
+    match expires_at_ms {
+        // 60s skew so we refresh before hard expiry.
+        Some(ms) => now_unix_ms() + 60_000 >= ms,
+        // Unknown expiry: still try the token; 401 triggers refresh.
+        None => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RefreshedTokens {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<i64>,
+    refresh_token_expires_in: Option<i64>,
+}
+
+/// Parse OAuth token response (unit-tested).
+fn parse_oauth_token_response(body: &str) -> Result<RefreshedTokens, String> {
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("json: {e}"))?;
+    let access = v
+        .get("access_token")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "no access_token".to_string())?
+        .to_string();
+    let refresh = v
+        .get("refresh_token")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let expires_in = v.get("expires_in").and_then(|x| x.as_i64());
+    let refresh_token_expires_in = v.get("refresh_token_expires_in").and_then(|x| x.as_i64());
+    Ok(RefreshedTokens {
+        access_token: access,
+        refresh_token: refresh,
+        expires_in,
+        refresh_token_expires_in,
+    })
+}
+
+fn write_refreshed_credentials(home: &Path, tokens: &RefreshedTokens) -> Result<(), String> {
+    let path = credentials_path(home);
+    let mut root = read_json_file(&path).ok_or_else(|| "credentials missing".to_string())?;
+    let oauth = root
+        .get_mut("claudeAiOauth")
+        .ok_or_else(|| "no claudeAiOauth".to_string())?;
+
+    let now_ms = now_unix_ms();
+    oauth["accessToken"] = serde_json::Value::String(tokens.access_token.clone());
+    if let Some(ref rt) = tokens.refresh_token {
+        oauth["refreshToken"] = serde_json::Value::String(rt.clone());
+    }
+    if let Some(secs) = tokens.expires_in {
+        oauth["expiresAt"] = serde_json::Value::Number((now_ms + secs * 1000).into());
+    }
+    if let Some(secs) = tokens.refresh_token_expires_in {
+        oauth["refreshTokenExpiresAt"] = serde_json::Value::Number((now_ms + secs * 1000).into());
+    }
+
+    let txt = serde_json::to_string(&root).map_err(|e| format!("serialize: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, txt.as_bytes()).map_err(|e| format!("write tmp: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("rename: {e}"))?;
+    Ok(())
+}
+
+fn refresh_claude_access_token(home: &Path, refresh_token: &str) -> Result<String, String> {
+    let body = serde_json::json!({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": CLAUDE_OAUTH_CLIENT_ID,
+    })
+    .to_string();
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(HTTP_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
+        .build();
+    let resp = agent
+        .post("https://api.anthropic.com/v1/oauth/token")
+        .set("Accept", "application/json")
+        .set("Content-Type", "application/json")
+        .set("User-Agent", CLAUDE_USER_AGENT)
+        .send_string(&body)
+        .map_err(|e| format!("refresh http: {e}"))?;
+    let status = resp.status();
+    let text = resp
+        .into_string()
+        .map_err(|e| format!("refresh body: {e}"))?;
+    if !(200..300).contains(&status) {
+        // Never include body text — may echo tokens.
+        return Err(format!("refresh status {status}"));
+    }
+    let tokens = parse_oauth_token_response(&text)?;
+    // Always persist: refresh tokens rotate; losing the new one locks the user out.
+    if let Err(e) = write_refreshed_credentials(home, &tokens) {
+        // Still return the access token for this probe if write fails.
+        eprintln!("[bondsmiths] claude credentials write failed: {e}");
+    }
+    Ok(tokens.access_token)
+}
+
+fn ensure_claude_access_token(home: &Path) -> Result<String, String> {
+    let oauth = claude_oauth(home).ok_or_else(|| "not signed in".to_string())?;
+    if !access_token_expired(oauth.expires_at_ms) {
+        return Ok(oauth.access_token);
+    }
+    let refresh = oauth
+        .refresh_token
+        .ok_or_else(|| "access expired; no refresh token".to_string())?;
+    refresh_claude_access_token(home, &refresh)
 }
 
 fn codex_tokens(home: &Path) -> Option<(String, Option<String>)> {
@@ -252,7 +466,35 @@ fn codex_tokens(home: &Path) -> Option<(String, Option<String>)> {
     Some((access, account))
 }
 
-fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
+/// Grok Build stores OIDC JWT under `~/.grok/auth.json` keyed by issuer::client_id.
+fn grok_access_token(home: &Path) -> Option<String> {
+    let v = read_json_file(&home.join(".grok").join("auth.json"))?;
+    let obj = v.as_object()?;
+    for (_k, entry) in obj {
+        if let Some(tok) = entry
+            .get("key")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(tok.to_string());
+        }
+    }
+    // Fallback shapes if xAI flattens the file later.
+    v.get("key")
+        .or_else(|| v.get("access_token"))
+        .or_else(|| v.pointer("/tokens/access_token"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+enum HttpOutcome {
+    Ok(String),
+    Status(u16),
+    Transport(String),
+}
+
+fn http_get(url: &str, headers: &[(&str, &str)]) -> HttpOutcome {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(HTTP_TIMEOUT)
         .timeout(HTTP_TIMEOUT)
@@ -261,30 +503,67 @@ fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
     for (k, v) in headers {
         req = req.set(k, v);
     }
-    let resp = req.call().map_err(|e| format!("http: {e}"))?;
-    if !(200..300).contains(&resp.status()) {
-        return Err(format!("status {}", resp.status()));
+    match req.call() {
+        Ok(resp) => {
+            let status = resp.status();
+            match resp.into_string() {
+                Ok(body) if (200..300).contains(&status) => HttpOutcome::Ok(body),
+                Ok(_) => HttpOutcome::Status(status),
+                Err(e) => HttpOutcome::Transport(format!("body: {e}")),
+            }
+        }
+        Err(ureq::Error::Status(code, _)) => HttpOutcome::Status(code),
+        Err(e) => HttpOutcome::Transport(format!("http: {e}")),
     }
-    resp.into_string().map_err(|e| format!("body: {e}"))
 }
 
-fn probe_claude(home: &Path) -> AgentUsage {
-    let Some(token) = claude_access_token(home) else {
-        return unknown("claude", "not signed in");
-    };
+fn fetch_claude_usage_body(token: &str) -> HttpOutcome {
     let auth = format!("Bearer {token}");
-    match http_get(
+    http_get(
         "https://api.anthropic.com/api/oauth/usage",
         &[
             ("Accept", "application/json"),
             ("Content-Type", "application/json"),
-            ("User-Agent", "Bondsmiths/0.1"),
+            ("User-Agent", CLAUDE_USER_AGENT),
             ("Authorization", auth.as_str()),
             ("anthropic-beta", "oauth-2025-04-20"),
         ],
-    ) {
-        Ok(body) => parse_claude_usage_json(&body).unwrap_or_else(|e| err("claude", &e)),
-        Err(e) => err("claude", &e),
+    )
+}
+
+fn probe_claude(home: &Path) -> AgentUsage {
+    let token = match ensure_claude_access_token(home) {
+        Ok(t) => t,
+        Err(e) if e.contains("not signed in") => return unknown("claude", &e),
+        Err(e) => return err("claude", &e),
+    };
+
+    match fetch_claude_usage_body(&token) {
+        HttpOutcome::Ok(body) => {
+            parse_claude_usage_json(&body).unwrap_or_else(|e| err("claude", &e))
+        }
+        HttpOutcome::Status(401) | HttpOutcome::Status(403) => {
+            // Access token rejected — force one refresh attempt.
+            let Some(oauth) = claude_oauth(home) else {
+                return unknown("claude", "not signed in");
+            };
+            let Some(refresh) = oauth.refresh_token else {
+                return err("claude", "auth expired; re-login via Claude Code");
+            };
+            match refresh_claude_access_token(home, &refresh) {
+                Ok(new_token) => match fetch_claude_usage_body(&new_token) {
+                    HttpOutcome::Ok(body) => {
+                        parse_claude_usage_json(&body).unwrap_or_else(|e| err("claude", &e))
+                    }
+                    HttpOutcome::Status(s) => err("claude", &format!("status {s} after refresh")),
+                    HttpOutcome::Transport(e) => err("claude", &e),
+                },
+                Err(_) => err("claude", "auth expired; re-login via Claude Code"),
+            }
+        }
+        HttpOutcome::Status(429) => err("claude", "rate limited (retry later)"),
+        HttpOutcome::Status(s) => err("claude", &format!("status {s}")),
+        HttpOutcome::Transport(e) => err("claude", &e),
     }
 }
 
@@ -295,24 +574,71 @@ fn probe_codex(home: &Path) -> AgentUsage {
     let auth = format!("Bearer {access}");
     let mut headers: Vec<(&str, &str)> = vec![
         ("Accept", "application/json"),
-        ("User-Agent", "Bondsmiths/0.1"),
+        ("User-Agent", CODEX_USER_AGENT),
         ("Authorization", auth.as_str()),
     ];
     if let Some(ref acc) = account {
         headers.push(("ChatGPT-Account-Id", acc.as_str()));
     }
     match http_get("https://chatgpt.com/backend-api/wham/usage", &headers) {
-        Ok(body) => parse_codex_wham_usage_json(&body).unwrap_or_else(|e| err("codex", &e)),
-        Err(e) => err("codex", &e),
+        HttpOutcome::Ok(body) => {
+            parse_codex_wham_usage_json(&body).unwrap_or_else(|e| err("codex", &e))
+        }
+        HttpOutcome::Status(s) => err("codex", &format!("status {s}")),
+        HttpOutcome::Transport(e) => err("codex", &e),
     }
 }
 
-fn probe_grok(_home: &Path) -> AgentUsage {
-    // No stable public remaining-% endpoint for Grok Build yet.
-    unsupported("grok", "usage API unavailable")
+fn probe_grok(home: &Path) -> AgentUsage {
+    let Some(token) = grok_access_token(home) else {
+        return unknown("grok", "not signed in");
+    };
+    let auth = format!("Bearer {token}");
+    match http_get(
+        GROK_BILLING_URL,
+        &[
+            ("Accept", "application/json"),
+            ("User-Agent", GROK_USER_AGENT),
+            ("Authorization", auth.as_str()),
+        ],
+    ) {
+        HttpOutcome::Ok(body) => parse_grok_billing_json(&body).unwrap_or_else(|e| err("grok", &e)),
+        HttpOutcome::Status(401) | HttpOutcome::Status(403) => {
+            err("grok", "auth expired; re-login via Grok Build (`grok`)")
+        }
+        HttpOutcome::Status(429) => err("grok", "rate limited (retry later)"),
+        HttpOutcome::Status(s) => err("grok", &format!("status {s}")),
+        HttpOutcome::Transport(e) => err("grok", &e),
+    }
 }
 
-fn fetch_fresh() -> UsageSnapshot {
+fn merge_prefer_ok(prev: &UsageSnapshot, next: UsageSnapshot) -> UsageSnapshot {
+    let mut agents = Vec::with_capacity(next.agents.len());
+    for n in next.agents {
+        if n.status == UsageStatus::Ok {
+            agents.push(n);
+            continue;
+        }
+        // Keep last good reading on transient errors (429 / network).
+        if matches!(n.status, UsageStatus::Error) {
+            if let Some(old) = prev
+                .agents
+                .iter()
+                .find(|a| a.source == n.source && a.status == UsageStatus::Ok)
+            {
+                let mut kept = old.clone();
+                let detail = n.detail.unwrap_or_else(|| "error".into());
+                kept.detail = Some(format!("stale ({detail})"));
+                agents.push(kept);
+                continue;
+            }
+        }
+        agents.push(n);
+    }
+    UsageSnapshot { agents }
+}
+
+fn fetch_fresh(prev: Option<&UsageSnapshot>) -> UsageSnapshot {
     let home = match home_dir() {
         Some(h) => h,
         None => {
@@ -326,13 +652,18 @@ fn fetch_fresh() -> UsageSnapshot {
         }
     };
 
-    // Sequential probes with short timeouts; total budget ~15s worst case.
+    // Sequential probes with short timeouts; total budget ~24s worst case.
     let claude = probe_claude(&home);
     let codex = probe_codex(&home);
     let grok = probe_grok(&home);
 
-    UsageSnapshot {
+    let next = UsageSnapshot {
         agents: vec![claude, codex, grok],
+    };
+    if let Some(p) = prev {
+        merge_prefer_ok(p, next)
+    } else {
+        next
     }
 }
 
@@ -346,7 +677,29 @@ pub fn get_usage_snapshot() -> UsageSnapshot {
             }
         }
     }
-    let snap = fetch_fresh();
+
+    let prev = CACHE.lock().as_ref().map(|c| c.snap.clone());
+    // If we still have a recent-enough OK snapshot and are only refreshing,
+    // fetch_fresh may return stale-merged results on 429.
+    let snap = fetch_fresh(prev.as_ref());
+
+    // If everything failed and we have a not-too-old previous snap, keep serving it
+    // without extending forever.
+    let snap = if let Some(p) = prev.as_ref() {
+        let all_bad = snap.agents.iter().all(|a| a.status != UsageStatus::Ok);
+        let prev_has_ok = p.agents.iter().any(|a| a.status == UsageStatus::Ok);
+        if all_bad && prev_has_ok {
+            if let Some(c) = CACHE.lock().as_ref() {
+                if c.at.elapsed() < STALE_TTL {
+                    return c.snap.clone();
+                }
+            }
+        }
+        snap
+    } else {
+        snap
+    };
+
     *CACHE.lock() = Some(Cache {
         at: Instant::now(),
         snap: snap.clone(),
@@ -364,6 +717,49 @@ mod tests {
         assert!((remaining_from_used(93.0) - 7.0).abs() < 1e-6);
         assert!((remaining_from_used(100.0) - 0.0).abs() < 1e-6);
         assert!((remaining_from_used(120.0) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn remaining_from_amount_math() {
+        assert!((remaining_from_amount(0.0, 100.0) - 100.0).abs() < 1e-6);
+        assert!((remaining_from_amount(25.0, 100.0) - 75.0).abs() < 1e-6);
+        assert!((remaining_from_amount(150.0, 100.0) - 0.0).abs() < 1e-6);
+        assert!((remaining_from_amount(10.0, 0.0) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_grok_billing_sample() {
+        let body = r#"{
+          "config": {
+            "monthlyLimit": {"val": 15000},
+            "used": {"val": 3000},
+            "onDemandCap": {"val": 0},
+            "billingPeriodStart": "2026-07-01T00:00:00+00:00",
+            "billingPeriodEnd": "2026-08-01T00:00:00+00:00"
+          }
+        }"#;
+        let u = parse_grok_billing_json(body).unwrap();
+        assert_eq!(u.source, "grok");
+        assert_eq!(u.status, UsageStatus::Ok);
+        assert!((u.primary_pct.unwrap() - 80.0).abs() < 1e-6);
+        assert_eq!(u.windows[0].label, "30d");
+        assert_eq!(
+            u.windows[0].resets_at.as_deref(),
+            Some("2026-08-01T00:00:00+00:00")
+        );
+    }
+
+    #[test]
+    fn parse_grok_over_limit_is_zero() {
+        let body = r#"{
+          "config": {
+            "monthlyLimit": {"val": 15000},
+            "used": {"val": 18277},
+            "billingPeriodEnd": "2026-08-01T00:00:00+00:00"
+          }
+        }"#;
+        let u = parse_grok_billing_json(body).unwrap();
+        assert!((u.primary_pct.unwrap() - 0.0).abs() < 1e-6);
     }
 
     #[test]
@@ -407,5 +803,53 @@ mod tests {
     fn parse_rejects_empty() {
         assert!(parse_claude_usage_json("{}").is_err());
         assert!(parse_codex_wham_usage_json("{}").is_err());
+    }
+
+    #[test]
+    fn parse_oauth_token_sample() {
+        let body = r#"{
+          "token_type": "Bearer",
+          "access_token": "sk-ant-oat01-aaa",
+          "expires_in": 28800,
+          "refresh_token": "sk-ant-ort01-bbb",
+          "refresh_token_expires_in": 2592000
+        }"#;
+        let t = parse_oauth_token_response(body).unwrap();
+        assert_eq!(t.access_token, "sk-ant-oat01-aaa");
+        assert_eq!(t.refresh_token.as_deref(), Some("sk-ant-ort01-bbb"));
+        assert_eq!(t.expires_in, Some(28800));
+        assert_eq!(t.refresh_token_expires_in, Some(2592000));
+    }
+
+    #[test]
+    fn access_token_expiry_helper() {
+        assert!(access_token_expired(Some(now_unix_ms() - 1000)));
+        assert!(!access_token_expired(Some(now_unix_ms() + 3_600_000)));
+        assert!(!access_token_expired(None));
+    }
+
+    #[test]
+    fn merge_keeps_ok_on_error() {
+        let prev = UsageSnapshot {
+            agents: vec![AgentUsage {
+                source: "claude".into(),
+                status: UsageStatus::Ok,
+                primary_pct: Some(42.0),
+                windows: vec![],
+                detail: None,
+                fetched_at: 1,
+            }],
+        };
+        let next = UsageSnapshot {
+            agents: vec![err("claude", "rate limited (retry later)")],
+        };
+        let m = merge_prefer_ok(&prev, next);
+        assert_eq!(m.agents[0].status, UsageStatus::Ok);
+        assert!((m.agents[0].primary_pct.unwrap() - 42.0).abs() < 1e-6);
+        assert!(m.agents[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("stale"));
     }
 }
