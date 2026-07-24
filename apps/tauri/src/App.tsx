@@ -118,39 +118,38 @@ function usageTitleFor(usage: AgentUsage | undefined, id: AgentId): string {
   return `${agentLabel(id)}: ${parts.join(" · ")}`;
 }
 
-/** Compact pill text: "1%·63%" = session · week when both exist. */
+/** Compact pill text: "1%·63%" = session · long-pool when both exist. */
 function usageCompactText(usage: AgentUsage | undefined): {
   text: string;
   sessionPct: number | null;
-  weekPct: number | null;
+  /** The long pool's percentage — weekly, monthly, or generic; see usagePoolPct(). */
+  poolPct: number | null;
   warnPct: number | null;
 } {
   const sessionPct = usageWindowPct(usage, SESSION_USAGE_LABELS);
-  // "weekPct" here means "the long pool's percentage", whatever its actual period is —
-  // see usagePoolPct() for the label that goes with it.
-  const weekPct = usagePoolPct(usage).pct;
+  const poolPct = usagePoolPct(usage).pct;
   const primary =
     usage?.primary_pct != null && Number.isFinite(usage.primary_pct)
       ? Math.round(usage.primary_pct)
       : null;
 
   let text = "—";
-  if (sessionPct != null && weekPct != null) {
+  if (sessionPct != null && poolPct != null) {
     // Compact dual: session · longer-pool (no letter prefixes).
-    text = `${sessionPct}·${weekPct}%`;
+    text = `${sessionPct}·${poolPct}%`;
   } else if (sessionPct != null) {
     text = `${sessionPct}%`;
-  } else if (weekPct != null) {
-    text = `${weekPct}%`;
+  } else if (poolPct != null) {
+    text = `${poolPct}%`;
   } else if (primary != null) {
     text = `${primary}%`;
   }
 
-  const candidates = [sessionPct, weekPct, primary].filter(
+  const candidates = [sessionPct, poolPct, primary].filter(
     (n): n is number => n != null,
   );
   const warnPct = candidates.length ? Math.min(...candidates) : null;
-  return { text, sessionPct, weekPct, warnPct };
+  return { text, sessionPct, poolPct, warnPct };
 }
 
 function statusLabel(s: Session) {
@@ -535,7 +534,7 @@ export default function App() {
               MAX_SESSION_PIP_COLUMNS,
             );
             const usage = usageByAgent[id];
-            const { text: usageText, sessionPct, weekPct, warnPct } =
+            const { text: usageText, sessionPct, poolPct, warnPct } =
               usageCompactText(usage);
             const usageTitle = usageTitleFor(usage, id);
             const statusTitle =
@@ -552,15 +551,15 @@ export default function App() {
                     ? "low"
                     : "";
             // Dual (5h + longer pool) stacks; single value (Codex/Grok) is centered.
-            const isDualUsage = sessionPct != null && weekPct != null;
+            const isDualUsage = sessionPct != null && poolPct != null;
             const usageTop = isDualUsage
               ? `${sessionPct}%`
               : sessionPct != null
                 ? `${sessionPct}%`
-                : weekPct != null
-                  ? `${weekPct}%`
+                : poolPct != null
+                  ? `${poolPct}%`
                   : usageText;
-            const usageBottom = isDualUsage ? `${weekPct}%` : null;
+            const usageBottom = isDualUsage ? `${poolPct}%` : null;
             const pipsClass =
               pipItems.length > 3
                 ? "cap-pips many"

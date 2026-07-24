@@ -655,6 +655,23 @@ fn probe_codex(home: &Path) -> AgentUsage {
     }
 }
 
+/// Turn one Grok billing HTTP outcome into `AgentUsage` — either the parsed body or a
+/// sanitized error. Shared by the primary credits request and the legacy fallback so the
+/// two call sites in `probe_grok` don't duplicate the same status/transport handling.
+fn interpret_grok_billing_outcome(outcome: HttpOutcome) -> AgentUsage {
+    match outcome {
+        HttpOutcome::Ok(body) => {
+            parse_grok_billing_json(&body).unwrap_or_else(|e| err("grok", &e))
+        }
+        HttpOutcome::Status(401) | HttpOutcome::Status(403) => {
+            err("grok", "auth expired; re-login via Grok Build (`grok`)")
+        }
+        HttpOutcome::Status(429) => err("grok", "rate limited (retry later)"),
+        HttpOutcome::Status(s) => err("grok", &format!("status {s}")),
+        HttpOutcome::Transport(e) => err("grok", &e),
+    }
+}
+
 fn probe_grok(home: &Path) -> AgentUsage {
     let Some(token) = grok_access_token(home) else {
         return unknown("grok", "not signed in");
@@ -666,31 +683,13 @@ fn probe_grok(home: &Path) -> AgentUsage {
         ("Authorization", auth.as_str()),
     ];
 
-    match http_get(GROK_BILLING_CREDITS_URL, &headers) {
-        HttpOutcome::Ok(body) => {
-            parse_grok_billing_json(&body).unwrap_or_else(|e| err("grok", &e))
-        }
-        // Credits endpoint contract not supported (older account/build) — fall back once.
-        // Every other outcome (401/403/429/5xx/timeout) resolves without a second request.
-        HttpOutcome::Status(400) | HttpOutcome::Status(404) => {
-            match http_get(GROK_BILLING_LEGACY_URL, &headers) {
-                HttpOutcome::Ok(body) => {
-                    parse_grok_billing_json(&body).unwrap_or_else(|e| err("grok", &e))
-                }
-                HttpOutcome::Status(401) | HttpOutcome::Status(403) => {
-                    err("grok", "auth expired; re-login via Grok Build (`grok`)")
-                }
-                HttpOutcome::Status(s) => err("grok", &format!("status {s}")),
-                HttpOutcome::Transport(e) => err("grok", &e),
-            }
-        }
-        HttpOutcome::Status(401) | HttpOutcome::Status(403) => {
-            err("grok", "auth expired; re-login via Grok Build (`grok`)")
-        }
-        HttpOutcome::Status(429) => err("grok", "rate limited (retry later)"),
-        HttpOutcome::Status(s) => err("grok", &format!("status {s}")),
-        HttpOutcome::Transport(e) => err("grok", &e),
+    let primary = http_get(GROK_BILLING_CREDITS_URL, &headers);
+    // Credits endpoint contract not supported (older account/build) — fall back once.
+    // Every other outcome (401/403/429/5xx/timeout) resolves without a second request.
+    if matches!(primary, HttpOutcome::Status(400) | HttpOutcome::Status(404)) {
+        return interpret_grok_billing_outcome(http_get(GROK_BILLING_LEGACY_URL, &headers));
     }
+    interpret_grok_billing_outcome(primary)
 }
 
 fn merge_prefer_ok(prev: &UsageSnapshot, next: UsageSnapshot) -> UsageSnapshot {
