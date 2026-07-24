@@ -77,13 +77,13 @@ function usageTitleFor(usage: AgentUsage | undefined, id: AgentId): string {
     return `${agentLabel(id)}: usage error${detail}`;
   }
   const parts = (usage.windows ?? []).map((w) => {
-    const left = Math.round(w.remaining_pct);
-    if (w.label === "7d" || w.label === "weekly") return `週 ${left}% 剩餘`;
-    if (w.label === "5h") return `5h ${left}% 剩餘`;
+    const pct = Math.round(w.remaining_pct);
+    if (w.label === "7d" || w.label === "weekly") return `Weekly ${pct}%`;
+    if (w.label === "5h") return `5h ${pct}%`;
     if (w.label === "30d" || w.label === "mo" || w.label === "month") {
-      return `月 ${left}% 剩餘`;
+      return `Monthly ${pct}%`;
     }
-    return `${w.label} ${left}% left`;
+    return `${w.label} ${pct}%`;
   });
   if (parts.length === 0) {
     const pct =
@@ -91,10 +91,10 @@ function usageTitleFor(usage: AgentUsage | undefined, id: AgentId): string {
         ? Math.round(usage.primary_pct)
         : null;
     return pct != null
-      ? `${agentLabel(id)} remaining: ${pct}%`
+      ? `${agentLabel(id)}: ${pct}%`
       : `${agentLabel(id)}: usage unknown`;
   }
-  return `${agentLabel(id)} 剩餘：${parts.join(" · ")}`;
+  return `${agentLabel(id)}: ${parts.join(" · ")}`;
 }
 
 /** Compact pill text: "1%·63%" = session · week when both exist. */
@@ -790,19 +790,19 @@ export default function App() {
                       const sessionPct = usageWindowPct(u, SESSION_USAGE_LABELS);
                       const weekPct = usageWindowPct(u, WEEK_USAGE_LABELS);
                       const bits: string[] = [];
-                      if (sessionPct != null) bits.push(`5h ${sessionPct}% left`);
+                      if (sessionPct != null) bits.push(`5h ${sessionPct}%`);
                       if (weekPct != null) {
                         const longLabel =
                           openRow.id === "grok" ||
                           (u.windows ?? []).some((w) =>
                             ["30d", "mo", "month"].includes(w.label),
                           )
-                            ? "月"
-                            : "週";
-                        bits.push(`${longLabel} ${weekPct}% left`);
+                            ? "Monthly"
+                            : "Weekly";
+                        bits.push(`${longLabel} ${weekPct}%`);
                       }
                       if (bits.length === 0 && u.primary_pct != null) {
-                        bits.push(`${Math.round(u.primary_pct)}% left`);
+                        bits.push(`${Math.round(u.primary_pct)}%`);
                       }
                       return bits.length ? bits.join(" · ") : "No usage windows";
                     })()}
@@ -921,13 +921,13 @@ export default function App() {
                           (u?.windows ?? []).some((w) =>
                             ["30d", "mo", "month"].includes(w.label),
                           )
-                            ? "月"
-                            : "週";
+                            ? "Monthly"
+                            : "Weekly";
                         if (sessionPct != null && weekPct != null) {
                           return `5h ${sessionPct}% · ${longLabel} ${weekPct}%`;
                         }
-                        if (sessionPct != null) return `5h ${sessionPct}% left`;
-                        if (weekPct != null) return `${longLabel} ${weekPct}% left`;
+                        if (sessionPct != null) return `5h ${sessionPct}%`;
+                        if (weekPct != null) return `${longLabel} ${weekPct}%`;
                         return usageTitleFor(u, a.id);
                       })()}
                     </div>
