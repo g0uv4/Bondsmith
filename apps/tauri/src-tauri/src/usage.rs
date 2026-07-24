@@ -3,6 +3,7 @@
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,13 +16,37 @@ const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 /// Must look like Claude Code — bare custom UAs land in a permanent 429 bucket.
 const CLAUDE_USER_AGENT: &str = "claude-code/2.1.212";
 const CODEX_USER_AGENT: &str = "Bondsmiths/0.1";
-/// Grok Build CLI chat proxy (same host the TUI uses for billing).
-const GROK_USER_AGENT: &str = "grok-cli";
+// Honest identifier — Bondsmiths is not the official Grok CLI and must not claim to be
+// one over the wire (see issue #9). Grok-specific request shaping below is otherwise
+// reverse-engineered from the current official open-source client, recorded once here:
+//
+//   Upstream:   https://github.com/xai-org/grok-build (public)
+//   Commit SHA: 69f0ba880aa98f55e3ac1dcc570e2f332f825fe2
+//   Checked:    2026-07-24
+//   Files:
+//     crates/codegen/xai-grok-shell/src/extensions/billing.rs  (request headers, endpoint)
+//     crates/codegen/xai-grok-http/src/lib.rs                  (CLIENT_MODE_HEADER, modes)
+//     crates/codegen/xai-grok-shell/src/auth/config.rs         (X-XAI-Token-Auth value)
+//     crates/codegen/xai-grok-env/src/lib.rs                   (cli-chat-proxy base URL)
+//
+// This is a private, unstable contract, not a documented public API — it may change
+// without notice. All of it is isolated to this module so a break is a one-file fix.
+const GROK_USER_AGENT: &str = "Bondsmiths/0.1";
+/// Value of the `X-XAI-Token-Auth` header the upstream client sends (`GrokComConfig`'s
+/// default `token_header`). A fixed compatibility string, not a secret.
+const GROK_TOKEN_AUTH_VALUE: &str = "xai-grok-cli";
+/// Header name upstream calls `CLIENT_MODE_HEADER`.
+const GROK_CLIENT_MODE_HEADER: &str = "x-grok-client-mode";
+/// Bondsmiths polls in the background on a timer, not driving an interactive TUI turn —
+/// "headless" is the honest classification of the two upstream sends (interactive/headless).
+const GROK_CLIENT_MODE_VALUE: &str = "headless";
 /// Current-period (typically weekly) shared-pool usage. Preferred source — see issue #7.
 const GROK_BILLING_CREDITS_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 /// Deprecated monthly billing pool. Only used when the credits endpoint's contract is
 /// explicitly unsupported (400/404), or when a credits response has no new-schema fields.
 const GROK_BILLING_LEGACY_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing";
+/// Hard cap on a Grok billing response body. See issue #9.
+const GROK_RESPONSE_MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -731,10 +756,13 @@ fn grok_credential(home: &Path) -> Result<GrokCredential, GrokAuthError> {
     select_grok_credential(&text, now_unix())
 }
 
+#[derive(Debug)]
 enum HttpOutcome {
     Ok(String),
     Status(u16),
     Transport(String),
+    /// Response body exceeded the caller's size cap — abandoned before full parsing.
+    TooLarge,
 }
 
 fn http_get(url: &str, headers: &[(&str, &str)]) -> HttpOutcome {
@@ -757,6 +785,125 @@ fn http_get(url: &str, headers: &[(&str, &str)]) -> HttpOutcome {
         }
         Err(ureq::Error::Status(code, _)) => HttpOutcome::Status(code),
         Err(e) => HttpOutcome::Transport(format!("http: {e}")),
+    }
+}
+
+/// Grok-specific hardened GET, isolated from the shared `http_get` used by other
+/// providers (issue #9's private-contract adapter): zero redirects (a 3xx is surfaced as
+/// an opaque `Status`, never silently followed) and a hard cap on the response body so a
+/// misbehaving or hostile endpoint can't force unbounded memory use. `max_bytes` is a
+/// parameter (rather than always `GROK_RESPONSE_MAX_BYTES`) purely so tests can use a
+/// small cap without transferring 64 KiB of fixture data.
+fn grok_http_get_bounded(url: &str, headers: &[(&str, &str)], max_bytes: u64) -> HttpOutcome {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(HTTP_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
+        .redirects(0)
+        .build();
+    let mut req = agent.get(url);
+    for (k, v) in headers {
+        req = req.set(k, v);
+    }
+    let resp = match req.call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, _)) => return HttpOutcome::Status(code),
+        Err(e) => return HttpOutcome::Transport(format!("http: {e}")),
+    };
+    let status = resp.status();
+    if !(200..300).contains(&status) {
+        return HttpOutcome::Status(status);
+    }
+
+    let mut body = Vec::new();
+    if let Err(e) = resp
+        .into_reader()
+        .take(max_bytes + 1)
+        .read_to_end(&mut body)
+    {
+        return HttpOutcome::Transport(format!("body: {e}"));
+    }
+    if body.len() as u64 > max_bytes {
+        return HttpOutcome::TooLarge;
+    }
+    match String::from_utf8(body) {
+        Ok(s) => HttpOutcome::Ok(s),
+        Err(_) => HttpOutcome::Transport("body: invalid utf8".into()),
+    }
+}
+
+/// Reject a header value that could inject a second header or carry unbounded data.
+/// Grok header values are either fixed constants or come from `select_grok_credential`'s
+/// `user_id` / a `grok --version` probe — none should ever legitimately contain a
+/// newline, and a very long value is itself a sign something is wrong upstream.
+fn sanitize_grok_header_value(v: &str) -> Option<&str> {
+    const MAX_HEADER_VALUE_LEN: usize = 256;
+    if v.is_empty() || v.len() > MAX_HEADER_VALUE_LEN {
+        return None;
+    }
+    if v.contains(['\r', '\n']) {
+        return None;
+    }
+    Some(v)
+}
+
+/// Best-effort `grok --version`, sanitized for use in the `x-grok-client-version` header.
+/// Never fabricates a version when the binary is missing or the call fails — see issue #9
+/// (ADR-006 in the originating spec): an invented "looks official" version is worse than
+/// omitting the header, since it could hide a real client/server contract mismatch.
+fn grok_client_version() -> Option<String> {
+    let output = std::process::Command::new("grok")
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let first_line = text.lines().next().unwrap_or("").trim();
+    sanitize_grok_header_value(first_line).map(|s| s.to_string())
+}
+
+/// Failure classification for a Grok billing attempt — shared vocabulary for whether a
+/// bounded-stale reading is later permitted (issue #10) and for what gets logged. Never
+/// derived from a `detail` string; always the direct classification of the underlying
+/// `HttpOutcome` / `GrokAuthError`. See issue #9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureClass {
+    /// Network/DNS/timeout, or a status the server itself flags as temporary.
+    Transient,
+    /// Credential rejected or absent — must not be bridged with stale data.
+    Authentication,
+    /// Local configuration problem (ambiguous/incomplete credential) — not the server's fault.
+    Configuration,
+    /// The credits endpoint's contract isn't available; the caller should try the legacy one.
+    UnsupportedContract,
+    /// Response too large or otherwise malformed.
+    Protocol,
+}
+
+#[allow(dead_code)] // consumed by the stale/cache rewrite in issue #10
+impl FailureClass {
+    fn of_http_outcome(outcome: &HttpOutcome) -> Option<Self> {
+        match outcome {
+            HttpOutcome::Ok(_) => None,
+            HttpOutcome::Status(400) | HttpOutcome::Status(404) => {
+                Some(FailureClass::UnsupportedContract)
+            }
+            HttpOutcome::Status(401) | HttpOutcome::Status(403) => {
+                Some(FailureClass::Authentication)
+            }
+            HttpOutcome::Status(408) | HttpOutcome::Status(429) => Some(FailureClass::Transient),
+            HttpOutcome::Status(s) if *s >= 500 => Some(FailureClass::Transient),
+            HttpOutcome::Status(_) => Some(FailureClass::Protocol),
+            HttpOutcome::Transport(_) => Some(FailureClass::Transient),
+            HttpOutcome::TooLarge => Some(FailureClass::Protocol),
+        }
+    }
+
+    fn of_grok_auth_error(_e: &GrokAuthError) -> Self {
+        // Every current variant (NotSignedIn / MissingUserId / Ambiguous) is a local
+        // credential-configuration problem, not a transient server condition.
+        FailureClass::Configuration
     }
 }
 
@@ -800,6 +947,7 @@ fn probe_claude(home: &Path) -> AgentUsage {
                     }
                     HttpOutcome::Status(s) => err("claude", &format!("status {s} after refresh")),
                     HttpOutcome::Transport(e) => err("claude", &e),
+                    HttpOutcome::TooLarge => err("claude", "response too large"),
                 },
                 Err(_) => err("claude", "auth expired; re-login via Claude Code"),
             }
@@ -807,6 +955,7 @@ fn probe_claude(home: &Path) -> AgentUsage {
         HttpOutcome::Status(429) => err("claude", "rate limited (retry later)"),
         HttpOutcome::Status(s) => err("claude", &format!("status {s}")),
         HttpOutcome::Transport(e) => err("claude", &e),
+        HttpOutcome::TooLarge => err("claude", "response too large"),
     }
 }
 
@@ -829,6 +978,7 @@ fn probe_codex(home: &Path) -> AgentUsage {
         }
         HttpOutcome::Status(s) => err("codex", &format!("status {s}")),
         HttpOutcome::Transport(e) => err("codex", &e),
+        HttpOutcome::TooLarge => err("codex", "response too large"),
     }
 }
 
@@ -846,6 +996,7 @@ fn interpret_grok_billing_outcome(outcome: HttpOutcome) -> AgentUsage {
         HttpOutcome::Status(429) => err("grok", "rate limited (retry later)"),
         HttpOutcome::Status(s) => err("grok", &format!("status {s}")),
         HttpOutcome::Transport(e) => err("grok", &e),
+        HttpOutcome::TooLarge => err("grok", "response too large"),
     }
 }
 
@@ -854,18 +1005,35 @@ fn probe_grok(home: &Path) -> AgentUsage {
         Ok(c) => c,
         Err(e) => return unknown("grok", e.message()),
     };
+
     let auth = format!("Bearer {}", credential.access_token);
-    let headers = [
+    // Identity headers required by the upstream billing contract (see the module-level
+    // provenance note). user_id comes from the selected credential; everything else is a
+    // fixed constant except the optional, never-faked client version.
+    let mut headers: Vec<(&str, &str)> = vec![
         ("Accept", "application/json"),
         ("User-Agent", GROK_USER_AGENT),
         ("Authorization", auth.as_str()),
+        ("X-XAI-Token-Auth", GROK_TOKEN_AUTH_VALUE),
+        (GROK_CLIENT_MODE_HEADER, GROK_CLIENT_MODE_VALUE),
     ];
+    if let Some(uid) = sanitize_grok_header_value(&credential.user_id) {
+        headers.push(("x-userid", uid));
+    }
+    let client_version = grok_client_version();
+    if let Some(ref ver) = client_version {
+        headers.push(("x-grok-client-version", ver));
+    }
 
-    let primary = http_get(GROK_BILLING_CREDITS_URL, &headers);
+    let primary = grok_http_get_bounded(GROK_BILLING_CREDITS_URL, &headers, GROK_RESPONSE_MAX_BYTES);
     // Credits endpoint contract not supported (older account/build) — fall back once.
-    // Every other outcome (401/403/429/5xx/timeout) resolves without a second request.
+    // Every other outcome (401/403/429/5xx/timeout/too-large) resolves without a retry.
     if matches!(primary, HttpOutcome::Status(400) | HttpOutcome::Status(404)) {
-        return interpret_grok_billing_outcome(http_get(GROK_BILLING_LEGACY_URL, &headers));
+        return interpret_grok_billing_outcome(grok_http_get_bounded(
+            GROK_BILLING_LEGACY_URL,
+            &headers,
+            GROK_RESPONSE_MAX_BYTES,
+        ));
     }
     interpret_grok_billing_outcome(primary)
 }
@@ -1435,5 +1603,122 @@ mod tests {
         assert_eq!(e, GrokAuthError::Ambiguous);
         assert!(!e.message().contains(uid_canary));
         assert!(!format!("{e:?}").contains(uid_canary));
+    }
+
+    // --- Grok request adapter hardening (issue #9) ---
+
+    #[test]
+    fn sanitize_grok_header_value_rejects_injection_and_bounds_length() {
+        assert_eq!(sanitize_grok_header_value("user-123"), Some("user-123"));
+        // CRLF / bare newline / bare CR — header-injection vectors.
+        assert_eq!(sanitize_grok_header_value("a\r\nX-Evil: 1"), None);
+        assert_eq!(sanitize_grok_header_value("a\nb"), None);
+        assert_eq!(sanitize_grok_header_value("a\rb"), None);
+        // Empty and over-long.
+        assert_eq!(sanitize_grok_header_value(""), None);
+        assert_eq!(sanitize_grok_header_value(&"x".repeat(257)), None);
+        assert!(sanitize_grok_header_value(&"x".repeat(256)).is_some());
+    }
+
+    #[test]
+    fn failure_class_maps_outcomes_without_reading_detail_strings() {
+        use FailureClass::*;
+        let cases: &[(HttpOutcome, Option<FailureClass>)] = &[
+            (HttpOutcome::Ok("body".into()), None),
+            (HttpOutcome::Status(400), Some(UnsupportedContract)),
+            (HttpOutcome::Status(404), Some(UnsupportedContract)),
+            (HttpOutcome::Status(401), Some(Authentication)),
+            (HttpOutcome::Status(403), Some(Authentication)),
+            (HttpOutcome::Status(408), Some(Transient)),
+            (HttpOutcome::Status(429), Some(Transient)),
+            (HttpOutcome::Status(500), Some(Transient)),
+            (HttpOutcome::Status(503), Some(Transient)),
+            (HttpOutcome::Status(418), Some(Protocol)),
+            (HttpOutcome::Transport("dns".into()), Some(Transient)),
+            (HttpOutcome::TooLarge, Some(Protocol)),
+        ];
+        for (outcome, expected) in cases {
+            assert_eq!(FailureClass::of_http_outcome(outcome), *expected, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn failure_class_treats_all_auth_errors_as_configuration() {
+        for e in [
+            GrokAuthError::NotSignedIn,
+            GrokAuthError::MissingUserId,
+            GrokAuthError::Ambiguous,
+        ] {
+            assert_eq!(FailureClass::of_grok_auth_error(&e), FailureClass::Configuration);
+        }
+    }
+
+    #[test]
+    fn grok_too_large_outcome_becomes_a_sanitized_error_not_a_parse() {
+        let u = interpret_grok_billing_outcome(HttpOutcome::TooLarge);
+        assert_eq!(u.status, UsageStatus::Error);
+        assert_eq!(u.source, "grok");
+        assert!(u.primary_pct.is_none());
+    }
+
+    #[test]
+    fn grok_bounded_get_rejects_oversized_body_from_a_local_server() {
+        // Spin a one-shot loopback server that returns a body larger than the tiny cap.
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let payload = "x".repeat(5000);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/billing");
+        let outcome = grok_http_get_bounded(&url, &[("Accept", "application/json")], 1024);
+        let _ = handle.join();
+        assert!(
+            matches!(outcome, HttpOutcome::TooLarge),
+            "expected TooLarge, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn grok_bounded_get_accepts_a_body_within_the_cap() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let payload = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/billing");
+        let outcome = grok_http_get_bounded(&url, &[("Accept", "application/json")], 1024);
+        let _ = handle.join();
+        match outcome {
+            HttpOutcome::Ok(body) => assert!(body.contains("\"ok\":true")),
+            other => panic!("expected Ok body, got {other:?}"),
+        }
     }
 }
