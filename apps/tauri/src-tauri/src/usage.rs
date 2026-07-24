@@ -604,28 +604,40 @@ pub fn select_grok_credential(auth_json: &str, now: i64) -> Result<GrokCredentia
         serde_json::from_str(auth_json).map_err(|_| GrokAuthError::NotSignedIn)?;
 
     let mut candidates: Vec<GrokCandidate> = Vec::new();
-    let mut had_missing_user_id = false;
+    // Tier of every otherwise-usable entry that's only missing user_id. Tracked by tier
+    // (not just a bool) so a broken *best* candidate can't be silently shadowed by a
+    // valid but lower-priority one — that would show the wrong account without warning,
+    // exactly what this function exists to prevent.
+    let mut missing_user_id_tiers: Vec<u8> = Vec::new();
 
     for entry in grok_all_entries(&root) {
         let Some(c) = grok_candidate_from_entry(entry, now) else {
             continue;
         };
         if c.user_id.is_none() {
-            had_missing_user_id = true;
+            missing_user_id_tiers.push(c.tier);
             continue;
         }
         candidates.push(c);
     }
 
-    if candidates.is_empty() {
-        return Err(if had_missing_user_id {
-            GrokAuthError::MissingUserId
-        } else {
-            GrokAuthError::NotSignedIn
-        });
+    let best_valid_tier = candidates.iter().map(|c| c.tier).min();
+    let best_missing_uid_tier = missing_user_id_tiers.into_iter().min();
+
+    let outranked_by_broken_entry = match (best_missing_uid_tier, best_valid_tier) {
+        (Some(missing), Some(valid)) => missing < valid,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    if outranked_by_broken_entry {
+        return Err(GrokAuthError::MissingUserId);
     }
 
-    let best_tier = candidates.iter().map(|c| c.tier).min().unwrap();
+    if candidates.is_empty() {
+        return Err(GrokAuthError::NotSignedIn);
+    }
+
+    let best_tier = best_valid_tier.unwrap();
     let mut top: Vec<&GrokCandidate> = candidates.iter().filter(|c| c.tier == best_tier).collect();
 
     if top.len() > 1 {
@@ -1097,6 +1109,36 @@ mod tests {
     }
 
     #[test]
+    fn select_grok_credential_4b_broken_best_tier_is_not_silently_shadowed_by_a_worse_valid_one() {
+        // The current-issuer entry (best tier) is missing user_id; a fully-valid legacy
+        // entry exists too. Falling back to the legacy account here would silently show
+        // the wrong account's usage — must error instead.
+        let auth = grok_fixture(
+            r#"{
+              "a": {"key": "current-tok", "issuer": "https://auth.x.ai"},
+              "b": {"key": "legacy-tok", "user_id": "u-legacy", "issuer": "https://accounts.x.ai/sign-in"}
+            }"#,
+        );
+        let e = expect_grok_err(select_grok_credential(&auth, NOW));
+        assert_eq!(e, GrokAuthError::MissingUserId);
+    }
+
+    #[test]
+    fn select_grok_credential_4c_broken_lower_tier_does_not_block_a_valid_best_tier() {
+        // Inverse of 4b: the *legacy* entry is missing user_id, but the current-issuer
+        // entry is fully valid. The broken entry is worse-tier, so it must not block
+        // selecting the good one.
+        let auth = grok_fixture(
+            r#"{
+              "a": {"key": "legacy-tok", "issuer": "https://accounts.x.ai/sign-in"},
+              "b": {"key": "current-tok", "user_id": "u-current", "issuer": "https://auth.x.ai"}
+            }"#,
+        );
+        let c = select_grok_credential(&auth, NOW).unwrap();
+        assert_eq!(c.access_token, "current-tok");
+    }
+
+    #[test]
     fn select_grok_credential_5_api_key_entry_is_excluded_in_favor_of_oidc() {
         let auth = grok_fixture(
             r#"{
@@ -1168,5 +1210,20 @@ mod tests {
         let e = expect_grok_err(select_grok_credential(&auth, NOW));
         assert!(!e.message().contains(canary));
         assert!(!format!("{e:?}").contains(canary));
+    }
+
+    #[test]
+    fn select_grok_credential_ambiguous_error_never_leaks_a_user_id_canary() {
+        let uid_canary = "user_CANARY-do-not-leak-this-id";
+        let auth = grok_fixture(&format!(
+            r#"{{
+              "a": {{"key": "tok-a", "user_id": "{uid_canary}", "issuer": "https://auth.x.ai"}},
+              "b": {{"key": "tok-b", "user_id": "u-b", "issuer": "https://auth.x.ai"}}
+            }}"#
+        ));
+        let e = expect_grok_err(select_grok_credential(&auth, NOW));
+        assert_eq!(e, GrokAuthError::Ambiguous);
+        assert!(!e.message().contains(uid_canary));
+        assert!(!format!("{e:?}").contains(uid_canary));
     }
 }
