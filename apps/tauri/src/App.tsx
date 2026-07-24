@@ -51,8 +51,12 @@ function agentLabel(a: string) {
 
 /** Session window labels (Claude 5h / Codex ~5h). */
 const SESSION_USAGE_LABELS = new Set(["5h"]);
-/** Longer pool labels (Claude 7d / Codex weekly / Grok monthly). */
-const WEEK_USAGE_LABELS = new Set(["7d", "weekly", "30d", "mo", "month"]);
+/** Weekly-only pool labels. Deliberately excludes monthly labels — see issue #7. */
+const WEEK_USAGE_LABELS = new Set(["7d", "weekly"]);
+/** Monthly-only pool labels (legacy Grok fallback, Claude 30d, etc.). */
+const MONTH_USAGE_LABELS = new Set(["30d", "mo", "month", "monthly"]);
+/** Backend reported a pool but couldn't identify its period (never guessed as weekly). */
+const GENERIC_USAGE_LABELS = new Set(["usage", "period"]);
 
 function usageWindowPct(
   usage: AgentUsage | undefined,
@@ -63,6 +67,24 @@ function usageWindowPct(
     return Math.round(w.remaining_pct);
   }
   return null;
+}
+
+/**
+ * The long-pool (non-session) percentage plus the label it should be displayed with,
+ * derived from the actual window the backend returned — never guessed from provider
+ * identity. Selection order: weekly > monthly > generic > none.
+ */
+function usagePoolPct(usage: AgentUsage | undefined): {
+  pct: number | null;
+  label: string;
+} {
+  const weekly = usageWindowPct(usage, WEEK_USAGE_LABELS);
+  if (weekly != null) return { pct: weekly, label: "Weekly" };
+  const monthly = usageWindowPct(usage, MONTH_USAGE_LABELS);
+  if (monthly != null) return { pct: monthly, label: "Monthly" };
+  const generic = usageWindowPct(usage, GENERIC_USAGE_LABELS);
+  if (generic != null) return { pct: generic, label: "Usage" };
+  return { pct: null, label: "" };
 }
 
 function usageTitleFor(usage: AgentUsage | undefined, id: AgentId): string {
@@ -78,12 +100,11 @@ function usageTitleFor(usage: AgentUsage | undefined, id: AgentId): string {
   }
   const parts = (usage.windows ?? []).map((w) => {
     const pct = Math.round(w.remaining_pct);
-    if (w.label === "7d" || w.label === "weekly") return `Weekly ${pct}%`;
+    if (WEEK_USAGE_LABELS.has(w.label)) return `Weekly ${pct}%`;
     if (w.label === "5h") return `5h ${pct}%`;
-    if (w.label === "30d" || w.label === "mo" || w.label === "month") {
-      return `Monthly ${pct}%`;
-    }
-    return `${w.label} ${pct}%`;
+    if (MONTH_USAGE_LABELS.has(w.label)) return `Monthly ${pct}%`;
+    // Unrecognized period (backend already refused to guess weekly/monthly).
+    return `Usage ${pct}%`;
   });
   if (parts.length === 0) {
     const pct =
@@ -105,7 +126,9 @@ function usageCompactText(usage: AgentUsage | undefined): {
   warnPct: number | null;
 } {
   const sessionPct = usageWindowPct(usage, SESSION_USAGE_LABELS);
-  const weekPct = usageWindowPct(usage, WEEK_USAGE_LABELS);
+  // "weekPct" here means "the long pool's percentage", whatever its actual period is —
+  // see usagePoolPct() for the label that goes with it.
+  const weekPct = usagePoolPct(usage).pct;
   const primary =
     usage?.primary_pct != null && Number.isFinite(usage.primary_pct)
       ? Math.round(usage.primary_pct)
@@ -788,18 +811,11 @@ export default function App() {
                       if (u.status === "unknown") return "Usage unknown";
                       if (u.status === "error") return "Usage error — hover for detail";
                       const sessionPct = usageWindowPct(u, SESSION_USAGE_LABELS);
-                      const weekPct = usageWindowPct(u, WEEK_USAGE_LABELS);
+                      const pool = usagePoolPct(u);
                       const bits: string[] = [];
                       if (sessionPct != null) bits.push(`5h ${sessionPct}%`);
-                      if (weekPct != null) {
-                        const longLabel =
-                          openRow.id === "grok" ||
-                          (u.windows ?? []).some((w) =>
-                            ["30d", "mo", "month"].includes(w.label),
-                          )
-                            ? "Monthly"
-                            : "Weekly";
-                        bits.push(`${longLabel} ${weekPct}%`);
+                      if (pool.pct != null) {
+                        bits.push(`${pool.label} ${pool.pct}%`);
                       }
                       if (bits.length === 0 && u.primary_pct != null) {
                         bits.push(`${Math.round(u.primary_pct)}%`);
@@ -915,19 +931,13 @@ export default function App() {
                     <div className="s">
                       {(() => {
                         const u = usageByAgent[a.id];
-                        const { sessionPct, weekPct } = usageCompactText(u);
-                        const longLabel =
-                          a.id === "grok" ||
-                          (u?.windows ?? []).some((w) =>
-                            ["30d", "mo", "month"].includes(w.label),
-                          )
-                            ? "Monthly"
-                            : "Weekly";
-                        if (sessionPct != null && weekPct != null) {
-                          return `5h ${sessionPct}% · ${longLabel} ${weekPct}%`;
+                        const { sessionPct } = usageCompactText(u);
+                        const pool = usagePoolPct(u);
+                        if (sessionPct != null && pool.pct != null) {
+                          return `5h ${sessionPct}% · ${pool.label} ${pool.pct}%`;
                         }
                         if (sessionPct != null) return `5h ${sessionPct}%`;
-                        if (weekPct != null) return `${longLabel} ${weekPct}%`;
+                        if (pool.pct != null) return `${pool.label} ${pool.pct}%`;
                         return usageTitleFor(u, a.id);
                       })()}
                     </div>
