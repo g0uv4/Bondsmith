@@ -47,15 +47,26 @@ export function emitDecision(source: Source, decision: Decision): number {
     );
     return 2;
   }
+  // PermissionRequest decision schema: hookSpecificOutput.decision.behavior.
   const body = {
     hookSpecificOutput: {
-      hookEventName: "PreToolUse",
-      permissionDecision: allow ? "allow" : "deny",
-      permissionDecisionReason: decision.reason || undefined,
+      hookEventName: "PermissionRequest",
+      decision: { behavior: allow ? "allow" : "deny" },
     },
   };
   process.stdout.write(`${JSON.stringify(body)}\n`);
-  return allow ? 0 : 2;
+  // Claude only parses structured JSON on exit 0. Deny is carried by
+  // decision.behavior rather than mixing JSON with a blocking exit 2.
+  return 0;
+}
+
+/** A decision we could not obtain is denied, never silently allowed — matching
+ * fallback_decision() in crates/bondsmiths-hooks. Events that need no decision
+ * yield null so the agent continues unimpeded. */
+function fallbackDecision(env: Envelope, reason: string): Decision | null {
+  return env.needs_decision
+    ? { id: env.id, decision: "deny", reason }
+    : null;
 }
 
 function sendToBridge(
@@ -78,17 +89,13 @@ function sendToBridge(
     };
 
     const timer = setTimeout(() => {
-      finish({
-        id: env.id,
-        decision: "allow",
-        reason: "timeout",
-      });
+      finish(fallbackDecision(env, "timeout"));
     }, timeoutMs);
 
     socket.setEncoding("utf8");
     socket.on("error", () => {
       clearTimeout(timer);
-      finish(null);
+      finish(fallbackDecision(env, "bridge_unavailable"));
     });
     socket.on("connect", () => {
       socket.write(encodeLine(env));
@@ -110,7 +117,7 @@ function sendToBridge(
           finish(d);
         } catch {
           clearTimeout(timer);
-          finish({ id: env.id, decision: "allow", reason: "bad_json" });
+          finish(fallbackDecision(env, "bad_json"));
         }
       }
     });

@@ -48,6 +48,15 @@ fn now_ts() -> i64 {
         .unwrap_or(0)
 }
 
+/// Tools that ride the permission channel without gating access to anything.
+/// They must never become a blocking approval card.
+const NON_GATING_TOOLS: &[&str] = &["askuserquestion"];
+
+fn is_non_gating_tool(tool: &str) -> bool {
+    let tool = tool.to_ascii_lowercase();
+    NON_GATING_TOOLS.contains(&tool.as_str())
+}
+
 fn normalize(source: Source, raw: &Value) -> Envelope {
     let session_id = {
         let s = str_field(raw, &["session_id", "sessionId", "thread_id", "id"]);
@@ -82,10 +91,15 @@ fn normalize(source: Source, raw: &Value) -> Envelope {
     // Only a real permission dialog needs the user to decide. `PreToolUse` fires
     // before EVERY tool call (including each sub-agent tool), so treating it as an
     // approval made the island ask to approve everything — status only instead.
-    let is_permission = hook_event.contains("permissionrequest")
+    let is_permission_event = hook_event.contains("permissionrequest")
         || (hook_event.contains("permission")
             && !hook_event.contains("denied")
             && !hook_event.contains("mode"));
+    // Some tools arrive on the permission channel without gating anything —
+    // `AskUserQuestion` is the agent asking the user a question, not requesting
+    // access. Blocking on those is actively harmful: the bridge's decision
+    // timeout is fail-closed, so an unattended question is denied and lost.
+    let is_permission = is_permission_event && !is_non_gating_tool(&tool);
     let is_pre_tool = hook_event.contains("pretool") || hook_event == "pre_tool_use";
     let is_stop = hook_event == "stop" || hook_event.contains("sessionend");
 
@@ -338,6 +352,25 @@ mod tests {
             env.permission.as_ref().map(|p| p.tool.as_str()),
             Some("Bash")
         );
+    }
+
+    /// AskUserQuestion arrives as a PermissionRequest but gates nothing. It must
+    /// not block: the bridge denies on timeout, which would silently swallow the
+    /// question whenever nobody is at the keyboard.
+    #[test]
+    fn ask_user_question_never_blocks() {
+        let raw = json!({
+            "hook_event_name": "PermissionRequest",
+            "session_id": "parent-session",
+            "tool_name": "AskUserQuestion",
+            "tool_input": {},
+        });
+
+        let env = normalize(Source::Claude, &raw);
+
+        assert!(!env.needs_decision);
+        assert_ne!(env.event, EventKind::Permission);
+        assert!(env.permission.is_none());
     }
 
     #[test]
