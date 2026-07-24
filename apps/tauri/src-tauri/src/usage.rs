@@ -466,26 +466,191 @@ fn codex_tokens(home: &Path) -> Option<(String, Option<String>)> {
     Some((access, account))
 }
 
-/// Grok Build stores OIDC JWT under `~/.grok/auth.json` keyed by issuer::client_id.
-fn grok_access_token(home: &Path) -> Option<String> {
-    let v = read_json_file(&home.join(".grok").join("auth.json"))?;
-    let obj = v.as_object()?;
-    for (_k, entry) in obj {
-        if let Some(tok) = entry
-            .get("key")
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            return Some(tok.to_string());
+// --------------- Grok credential selection (unit-tested; see issue #8) ---------------
+
+/// A Grok credential selected deterministically from `~/.grok/auth.json`. Deliberately does
+/// not derive `Debug`/`Serialize` — this must never reach a log line or the Tauri IPC surface.
+#[derive(Clone)]
+pub struct GrokCredential {
+    pub access_token: String,
+    /// Consumed by the request adapter added in issue #9 (sent as an identity header).
+    #[allow(dead_code)]
+    pub user_id: String,
+    /// Diagnostic-only: which priority tier this candidate matched.
+    #[allow(dead_code)]
+    pub scope_key: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrokAuthError {
+    NotSignedIn,
+    MissingUserId,
+    Ambiguous,
+}
+
+impl GrokAuthError {
+    pub fn message(&self) -> &'static str {
+        match self {
+            GrokAuthError::NotSignedIn => "not signed in",
+            GrokAuthError::MissingUserId => {
+                "Grok login is missing a user id; run `grok login` and retry"
+            }
+            GrokAuthError::Ambiguous => {
+                "multiple Grok logins found; run `grok login` to reselect"
+            }
         }
     }
-    // Fallback shapes if xAI flattens the file later.
-    v.get("key")
-        .or_else(|| v.get("access_token"))
-        .or_else(|| v.pointer("/tokens/access_token"))
+}
+
+struct GrokCandidate {
+    key: String,
+    user_id: Option<String>,
+    tier: u8,
+    tier_label: &'static str,
+    updated_at_ts: Option<i64>,
+}
+
+/// Issuer/scope string -> (priority tier, diagnostic label). Lower tier wins.
+fn grok_credential_tier(issuer: Option<&str>) -> (u8, &'static str) {
+    match issuer {
+        Some(s) if s.contains("auth.x.ai") => (0, "current"),
+        Some(s) if s.contains("accounts.x.ai") => (1, "legacy"),
+        Some(s) if !s.is_empty() => (2, "other-xai"),
+        _ => (3, "unspecified"),
+    }
+}
+
+fn grok_is_api_key_mode(mode: Option<&str>) -> bool {
+    mode.map(|m| m.to_ascii_lowercase())
+        .is_some_and(|m| m.contains("api_key") || m.contains("apikey") || m == "key")
+}
+
+/// `Ok(true)` = expired, `Ok(false)` = not expired / no expiry set, `Err(())` = present but
+/// unparseable — such a candidate must be treated as invalid, not silently kept alive.
+fn grok_entry_expired(expires_at: Option<&str>, now: i64) -> Result<bool, ()> {
+    match expires_at {
+        None => Ok(false),
+        Some(s) => {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+                return Ok(dt.timestamp() <= now);
+            }
+            if let Ok(secs) = s.parse::<i64>() {
+                return Ok(secs <= now);
+            }
+            Err(())
+        }
+    }
+}
+
+fn grok_str_field<'a>(entry: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| entry.get(*k))
         .and_then(|x| x.as_str())
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+}
+
+/// One raw auth-store entry -> a ranked candidate, or `None` if unusable (no key, API-key-only
+/// login, expired, or an unparseable expiry). A missing `user_id` does NOT exclude it here —
+/// that's tracked separately by the caller so a `user_id`-less best-tier candidate produces an
+/// actionable error instead of silently falling through to a worse one.
+fn grok_candidate_from_entry(entry: &serde_json::Value, now: i64) -> Option<GrokCandidate> {
+    let key = grok_str_field(entry, &["key", "access_token"])?.to_string();
+
+    if grok_is_api_key_mode(grok_str_field(entry, &["auth_mode", "authMode", "mode"])) {
+        return None;
+    }
+
+    let expires_at = grok_str_field(entry, &["expires_at", "expiresAt"]);
+    match grok_entry_expired(expires_at, now) {
+        Ok(true) | Err(()) => return None,
+        Ok(false) => {}
+    }
+
+    let issuer = grok_str_field(entry, &["issuer", "oidc_issuer", "scope"]);
+    let (tier, tier_label) = grok_credential_tier(issuer);
+    let user_id = grok_str_field(entry, &["user_id", "userId"]).map(|s| s.to_string());
+    let updated_at_ts = grok_str_field(entry, &["updated_at", "created_at"])
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp());
+
+    Some(GrokCandidate {
+        key,
+        user_id,
+        tier,
+        tier_label,
+        updated_at_ts,
+    })
+}
+
+/// Every candidate entry in the auth store, regardless of shape: a map of `{ id: entry }`
+/// (the common case), or a single flat entry at the root (legacy shape).
+fn grok_all_entries(root: &serde_json::Value) -> Vec<&serde_json::Value> {
+    if let Some(obj) = root.as_object() {
+        let nested: Vec<&serde_json::Value> = obj.values().filter(|v| v.is_object()).collect();
+        if !nested.is_empty() {
+            return nested;
+        }
+    }
+    vec![root]
+}
+
+/// Deterministically select the Grok credential to use for billing requests from the raw
+/// `~/.grok/auth.json` contents. Never takes "the first entry" — candidates are ranked by
+/// issuer tier (current `auth.x.ai` > legacy `accounts.x.ai` > other named xAI issuer >
+/// unspecified), then by most-recently-updated; a genuine tie is a hard error rather than an
+/// arbitrary pick. See issue #8.
+pub fn select_grok_credential(auth_json: &str, now: i64) -> Result<GrokCredential, GrokAuthError> {
+    let root: serde_json::Value =
+        serde_json::from_str(auth_json).map_err(|_| GrokAuthError::NotSignedIn)?;
+
+    let mut candidates: Vec<GrokCandidate> = Vec::new();
+    let mut had_missing_user_id = false;
+
+    for entry in grok_all_entries(&root) {
+        let Some(c) = grok_candidate_from_entry(entry, now) else {
+            continue;
+        };
+        if c.user_id.is_none() {
+            had_missing_user_id = true;
+            continue;
+        }
+        candidates.push(c);
+    }
+
+    if candidates.is_empty() {
+        return Err(if had_missing_user_id {
+            GrokAuthError::MissingUserId
+        } else {
+            GrokAuthError::NotSignedIn
+        });
+    }
+
+    let best_tier = candidates.iter().map(|c| c.tier).min().unwrap();
+    let mut top: Vec<&GrokCandidate> = candidates.iter().filter(|c| c.tier == best_tier).collect();
+
+    if top.len() > 1 {
+        // Tie-break on most-recently-updated, if that alone disambiguates.
+        if let Some(best_time) = top.iter().filter_map(|c| c.updated_at_ts).max() {
+            top.retain(|c| c.updated_at_ts == Some(best_time));
+        }
+    }
+
+    match top.as_slice() {
+        [only] => Ok(GrokCredential {
+            access_token: only.key.clone(),
+            user_id: only.user_id.clone().expect("filtered above"),
+            scope_key: only.tier_label,
+        }),
+        _ => Err(GrokAuthError::Ambiguous),
+    }
+}
+
+/// File-IO wrapper: re-reads `~/.grok/auth.json` fresh on every call (so an official-CLI
+/// token refresh is picked up automatically) and never writes back to it.
+fn grok_credential(home: &Path) -> Result<GrokCredential, GrokAuthError> {
+    let text = std::fs::read_to_string(home.join(".grok").join("auth.json"))
+        .map_err(|_| GrokAuthError::NotSignedIn)?;
+    select_grok_credential(&text, now_unix())
 }
 
 enum HttpOutcome {
@@ -590,10 +755,11 @@ fn probe_codex(home: &Path) -> AgentUsage {
 }
 
 fn probe_grok(home: &Path) -> AgentUsage {
-    let Some(token) = grok_access_token(home) else {
-        return unknown("grok", "not signed in");
+    let credential = match grok_credential(home) {
+        Ok(c) => c,
+        Err(e) => return unknown("grok", e.message()),
     };
-    let auth = format!("Bearer {token}");
+    let auth = format!("Bearer {}", credential.access_token);
     match http_get(
         GROK_BILLING_URL,
         &[
@@ -851,5 +1017,156 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("stale"));
+    }
+
+    // --- Grok credential selection (issue #8) ---
+
+    const NOW: i64 = 1_800_000_000; // fixed reference instant for all fixtures below
+
+    /// The auth store root is itself the map of `{ id: entry }` — no extra wrapper key.
+    /// This just documents that expectation at each call site.
+    fn grok_fixture(root_json: &str) -> String {
+        root_json.to_string()
+    }
+
+    /// `GrokCredential` deliberately doesn't derive `Debug` (it holds an access token), so
+    /// `Result::unwrap_err` can't be used directly — it requires `T: Debug`. This extracts
+    /// the error without ever formatting the `Ok` side.
+    fn expect_grok_err(
+        r: Result<GrokCredential, GrokAuthError>,
+    ) -> GrokAuthError {
+        match r {
+            Err(e) => e,
+            Ok(_) => panic!("expected an error, got a credential"),
+        }
+    }
+
+    #[test]
+    fn select_grok_credential_1_legacy_first_but_expired_is_skipped() {
+        let auth = grok_fixture(
+            r#"{
+              "a": {"key": "legacy-tok", "user_id": "u-legacy", "issuer": "https://accounts.x.ai/sign-in", "expires_at": "2020-01-01T00:00:00Z"},
+              "b": {"key": "current-tok", "user_id": "u-current", "issuer": "https://auth.x.ai"}
+            }"#,
+        );
+        let c = select_grok_credential(&auth, NOW).unwrap();
+        assert_eq!(c.access_token, "current-tok");
+        assert_eq!(c.user_id, "u-current");
+    }
+
+    #[test]
+    fn select_grok_credential_2_current_issuer_wins_over_legacy() {
+        let auth = grok_fixture(
+            r#"{
+              "a": {"key": "legacy-tok", "user_id": "u-legacy", "issuer": "https://accounts.x.ai/sign-in"},
+              "b": {"key": "current-tok", "user_id": "u-current", "issuer": "https://auth.x.ai"}
+            }"#,
+        );
+        let c = select_grok_credential(&auth, NOW).unwrap();
+        assert_eq!(c.access_token, "current-tok");
+    }
+
+    #[test]
+    fn select_grok_credential_3_selection_is_independent_of_map_order() {
+        let forward = grok_fixture(
+            r#"{
+              "a": {"key": "legacy-tok", "user_id": "u-legacy", "issuer": "https://accounts.x.ai/sign-in"},
+              "b": {"key": "current-tok", "user_id": "u-current", "issuer": "https://auth.x.ai"}
+            }"#,
+        );
+        let reversed = grok_fixture(
+            r#"{
+              "b": {"key": "current-tok", "user_id": "u-current", "issuer": "https://auth.x.ai"},
+              "a": {"key": "legacy-tok", "user_id": "u-legacy", "issuer": "https://accounts.x.ai/sign-in"}
+            }"#,
+        );
+        let c1 = select_grok_credential(&forward, NOW).unwrap();
+        let c2 = select_grok_credential(&reversed, NOW).unwrap();
+        assert_eq!(c1.access_token, c2.access_token);
+        assert_eq!(c1.access_token, "current-tok");
+    }
+
+    #[test]
+    fn select_grok_credential_4_missing_user_id_on_the_only_candidate_is_actionable() {
+        let auth = grok_fixture(
+            r#"{"a": {"key": "current-tok", "issuer": "https://auth.x.ai"}}"#,
+        );
+        let e = expect_grok_err(select_grok_credential(&auth, NOW));
+        assert_eq!(e, GrokAuthError::MissingUserId);
+        assert!(e.message().contains("grok login"));
+    }
+
+    #[test]
+    fn select_grok_credential_5_api_key_entry_is_excluded_in_favor_of_oidc() {
+        let auth = grok_fixture(
+            r#"{
+              "a": {"key": "apikey-tok", "user_id": "u-key", "auth_mode": "api_key"},
+              "b": {"key": "oidc-tok", "user_id": "u-oidc", "issuer": "https://auth.x.ai"}
+            }"#,
+        );
+        let c = select_grok_credential(&auth, NOW).unwrap();
+        assert_eq!(c.access_token, "oidc-tok");
+    }
+
+    #[test]
+    fn select_grok_credential_6_true_tie_is_ambiguous_not_arbitrary() {
+        let auth = grok_fixture(
+            r#"{
+              "a": {"key": "tok-a", "user_id": "u-a", "issuer": "https://auth.x.ai"},
+              "b": {"key": "tok-b", "user_id": "u-b", "issuer": "https://auth.x.ai"}
+            }"#,
+        );
+        let e = expect_grok_err(select_grok_credential(&auth, NOW));
+        assert_eq!(e, GrokAuthError::Ambiguous);
+    }
+
+    #[test]
+    fn select_grok_credential_6b_tie_broken_by_most_recently_updated() {
+        let auth = grok_fixture(
+            r#"{
+              "a": {"key": "tok-a", "user_id": "u-a", "issuer": "https://auth.x.ai", "updated_at": "2026-01-01T00:00:00Z"},
+              "b": {"key": "tok-b", "user_id": "u-b", "issuer": "https://auth.x.ai", "updated_at": "2026-06-01T00:00:00Z"}
+            }"#,
+        );
+        let c = select_grok_credential(&auth, NOW).unwrap();
+        assert_eq!(c.access_token, "tok-b");
+    }
+
+    #[test]
+    fn select_grok_credential_7_malformed_expires_at_invalidates_candidate() {
+        let auth = grok_fixture(
+            r#"{
+              "a": {"key": "bad-tok", "user_id": "u-bad", "issuer": "https://auth.x.ai", "expires_at": "not-a-date"},
+              "b": {"key": "good-tok", "user_id": "u-good", "issuer": "https://accounts.x.ai/sign-in"}
+            }"#,
+        );
+        let c = select_grok_credential(&auth, NOW).unwrap();
+        assert_eq!(c.access_token, "good-tok");
+    }
+
+    #[test]
+    fn select_grok_credential_8_root_flat_shape_is_treated_as_one_entry() {
+        let auth = r#"{"key": "flat-tok", "user_id": "u-flat", "issuer": "https://auth.x.ai"}"#;
+        let c = select_grok_credential(auth, NOW).unwrap();
+        assert_eq!(c.access_token, "flat-tok");
+        assert_eq!(c.user_id, "u-flat");
+    }
+
+    #[test]
+    fn select_grok_credential_no_entries_is_not_signed_in() {
+        let auth = grok_fixture("{}");
+        let e = expect_grok_err(select_grok_credential(&auth, NOW));
+        assert_eq!(e, GrokAuthError::NotSignedIn);
+    }
+
+    #[test]
+    fn select_grok_credential_errors_never_leak_the_secret_canary() {
+        let canary = "sk-CANARY-super-secret-token-do-not-leak";
+        let auth = grok_fixture(&format!(
+            r#"{{"a": {{"key": "{canary}", "issuer": "https://auth.x.ai", "expires_at": "garbage"}}}}"#
+        ));
+        let e = expect_grok_err(select_grok_credential(&auth, NOW));
+        assert!(!e.message().contains(canary));
+        assert!(!format!("{e:?}").contains(canary));
     }
 }
