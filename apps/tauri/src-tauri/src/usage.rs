@@ -345,8 +345,7 @@ pub fn parse_grok_billing_json(body: &str) -> Result<AgentUsage, String> {
                 remaining_pct: remaining,
                 resets_at: resets,
             }],
-            detail: (label == "usage")
-                .then(|| "unrecognized billing period type".to_string()),
+            detail: (label == "usage").then(|| "unrecognized billing period type".to_string()),
             fetched_at: now_unix(),
         });
     }
@@ -589,9 +588,7 @@ impl GrokAuthError {
             GrokAuthError::MissingUserId => {
                 "Grok login is missing a user id; run `grok login` and retry"
             }
-            GrokAuthError::Ambiguous => {
-                "multiple Grok logins found; run `grok login` to reselect"
-            }
+            GrokAuthError::Ambiguous => "multiple Grok logins found; run `grok login` to reselect",
         }
     }
 }
@@ -1069,9 +1066,7 @@ fn probe_codex_usage(home: &Path) -> AgentUsage {
 /// two call sites in `probe_grok` don't duplicate the same status/transport handling.
 fn interpret_grok_billing_outcome(outcome: HttpOutcome) -> AgentUsage {
     match outcome {
-        HttpOutcome::Ok(body) => {
-            parse_grok_billing_json(&body).unwrap_or_else(|e| err("grok", &e))
-        }
+        HttpOutcome::Ok(body) => parse_grok_billing_json(&body).unwrap_or_else(|e| err("grok", &e)),
         HttpOutcome::Status(401) | HttpOutcome::Status(403) => {
             err("grok", "auth expired; re-login via Grok Build (`grok`)")
         }
@@ -1112,7 +1107,8 @@ fn probe_grok(home: &Path) -> ProbeResult {
         headers.push(("x-grok-client-version", ver));
     }
 
-    let primary = grok_http_get_bounded(GROK_BILLING_CREDITS_URL, &headers, GROK_RESPONSE_MAX_BYTES);
+    let primary =
+        grok_http_get_bounded(GROK_BILLING_CREDITS_URL, &headers, GROK_RESPONSE_MAX_BYTES);
     // Credits endpoint contract not supported (older account/build) — fall back once.
     // Every other outcome (401/403/429/5xx/timeout/too-large) resolves without a retry.
     let outcome = if matches!(primary, HttpOutcome::Status(400) | HttpOutcome::Status(404)) {
@@ -1160,10 +1156,9 @@ fn merge_agent_usage_at(
     let Some(old) = previous else {
         return current;
     };
-    let has_value = matches!(old.status, UsageStatus::Ok | UsageStatus::Stale)
-        && old.primary_pct.is_some();
-    let within_ttl =
-        now_unix.saturating_sub(old.fetched_at) <= STALE_TTL.as_secs() as i64;
+    let has_value =
+        matches!(old.status, UsageStatus::Ok | UsageStatus::Stale) && old.primary_pct.is_some();
+    let within_ttl = now_unix.saturating_sub(old.fetched_at) <= STALE_TTL.as_secs() as i64;
     if has_value && within_ttl {
         let mut stale = old.clone();
         stale.status = UsageStatus::Stale;
@@ -1195,8 +1190,7 @@ fn fetch_fresh(prev: Option<&UsageSnapshot>, now_unix: i64) -> UsageSnapshot {
     let agents = probes
         .into_iter()
         .map(|pr| {
-            let previous =
-                prev.and_then(|p| p.agents.iter().find(|a| a.source == pr.usage.source));
+            let previous = prev.and_then(|p| p.agents.iter().find(|a| a.source == pr.usage.source));
             merge_agent_usage_at(previous, pr.usage, pr.failure, now_unix)
         })
         .collect();
@@ -1269,7 +1263,10 @@ mod tests {
             u.windows[0].resets_at.as_deref(),
             Some("2026-08-01T00:00:00+00:00")
         );
-        assert!(u.detail.is_some(), "legacy fallback must be explicitly labeled in detail");
+        assert!(
+            u.detail.is_some(),
+            "legacy fallback must be explicitly labeled in detail"
+        );
     }
 
     #[test]
@@ -1304,12 +1301,30 @@ mod tests {
     fn parse_grok_legacy_denominator_edge_cases_never_panic() {
         let cases: &[(&str, bool)] = &[
             // (body, expect_ok)
-            (r#"{"config":{"monthlyLimit":{"val":0},"used":{"val":5},"billingPeriodEnd":"x"}}"#, true),
-            (r#"{"config":{"monthlyLimit":{"val":-100},"used":{"val":5},"billingPeriodEnd":"x"}}"#, true),
-            (r#"{"config":{"used":{"val":5},"billingPeriodEnd":"x"}}"#, false),
-            (r#"{"config":{"monthlyLimit":{"val":100},"billingPeriodEnd":"x"}}"#, false),
-            (r#"{"config":{"monthlyLimit":{"val":"lots"},"used":{"val":5}}}"#, false),
-            (r#"{"config":{"monthlyLimit":{"val":100},"used":{"val":250}}}"#, true),
+            (
+                r#"{"config":{"monthlyLimit":{"val":0},"used":{"val":5},"billingPeriodEnd":"x"}}"#,
+                true,
+            ),
+            (
+                r#"{"config":{"monthlyLimit":{"val":-100},"used":{"val":5},"billingPeriodEnd":"x"}}"#,
+                true,
+            ),
+            (
+                r#"{"config":{"used":{"val":5},"billingPeriodEnd":"x"}}"#,
+                false,
+            ),
+            (
+                r#"{"config":{"monthlyLimit":{"val":100},"billingPeriodEnd":"x"}}"#,
+                false,
+            ),
+            (
+                r#"{"config":{"monthlyLimit":{"val":"lots"},"used":{"val":5}}}"#,
+                false,
+            ),
+            (
+                r#"{"config":{"monthlyLimit":{"val":100},"used":{"val":250}}}"#,
+                true,
+            ),
         ];
         for (body, expect_ok) in cases {
             let result = parse_grok_billing_json(body);
@@ -1338,7 +1353,10 @@ mod tests {
         let u = parse_grok_billing_json(body).unwrap();
         assert_eq!(u.windows[0].label, "weekly");
         assert!((u.primary_pct.unwrap() - 57.5).abs() < 1e-6);
-        assert_eq!(u.windows[0].resets_at.as_deref(), Some("2026-06-08T00:00:00Z"));
+        assert_eq!(
+            u.windows[0].resets_at.as_deref(),
+            Some("2026-06-08T00:00:00Z")
+        );
         assert!(u.detail.is_none());
     }
 
@@ -1346,8 +1364,24 @@ mod tests {
     fn parse_grok_credits_boundary_values() {
         let zero_used = r#"{"config":{"creditUsagePercent":0,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY"}}}"#;
         let full_used = r#"{"config":{"creditUsagePercent":100,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY"}}}"#;
-        assert!((parse_grok_billing_json(zero_used).unwrap().primary_pct.unwrap() - 100.0).abs() < 1e-6);
-        assert!((parse_grok_billing_json(full_used).unwrap().primary_pct.unwrap() - 0.0).abs() < 1e-6);
+        assert!(
+            (parse_grok_billing_json(zero_used)
+                .unwrap()
+                .primary_pct
+                .unwrap()
+                - 100.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (parse_grok_billing_json(full_used)
+                .unwrap()
+                .primary_pct
+                .unwrap()
+                - 0.0)
+                .abs()
+                < 1e-6
+        );
     }
 
     #[test]
@@ -1518,7 +1552,10 @@ mod tests {
         );
         assert_eq!(m.status, UsageStatus::Stale);
         assert!((m.primary_pct.unwrap() - 42.0).abs() < 1e-6);
-        assert_eq!(m.fetched_at, T0, "stale must keep the last real success time");
+        assert_eq!(
+            m.fetched_at, T0,
+            "stale must keep the last real success time"
+        );
         assert!(m.detail.as_deref().unwrap_or("").contains("stale"));
     }
 
@@ -1597,7 +1634,11 @@ mod tests {
                 Some(class),
                 T0 + 60, // well within TTL
             );
-            assert_eq!(m.status, UsageStatus::Error, "class {class:?} must not bridge");
+            assert_eq!(
+                m.status,
+                UsageStatus::Error,
+                "class {class:?} must not bridge"
+            );
             assert!(m.primary_pct.is_none());
         }
     }
@@ -1641,9 +1682,7 @@ mod tests {
     /// `GrokCredential` deliberately doesn't derive `Debug` (it holds an access token), so
     /// `Result::unwrap_err` can't be used directly — it requires `T: Debug`. This extracts
     /// the error without ever formatting the `Ok` side.
-    fn expect_grok_err(
-        r: Result<GrokCredential, GrokAuthError>,
-    ) -> GrokAuthError {
+    fn expect_grok_err(r: Result<GrokCredential, GrokAuthError>) -> GrokAuthError {
         match r {
             Err(e) => e,
             Ok(_) => panic!("expected an error, got a credential"),
@@ -1697,9 +1736,7 @@ mod tests {
 
     #[test]
     fn select_grok_credential_4_missing_user_id_on_the_only_candidate_is_actionable() {
-        let auth = grok_fixture(
-            r#"{"a": {"key": "current-tok", "issuer": "https://auth.x.ai"}}"#,
-        );
+        let auth = grok_fixture(r#"{"a": {"key": "current-tok", "issuer": "https://auth.x.ai"}}"#);
         let e = expect_grok_err(select_grok_credential(&auth, NOW));
         assert_eq!(e, GrokAuthError::MissingUserId);
         assert!(e.message().contains("grok login"));
@@ -1857,7 +1894,11 @@ mod tests {
             (HttpOutcome::TooLarge, Some(Protocol)),
         ];
         for (outcome, expected) in cases {
-            assert_eq!(FailureClass::of_http_outcome(outcome), *expected, "{outcome:?}");
+            assert_eq!(
+                FailureClass::of_http_outcome(outcome),
+                *expected,
+                "{outcome:?}"
+            );
         }
     }
 
@@ -1868,7 +1909,10 @@ mod tests {
             GrokAuthError::MissingUserId,
             GrokAuthError::Ambiguous,
         ] {
-            assert_eq!(FailureClass::of_grok_auth_error(&e), FailureClass::Configuration);
+            assert_eq!(
+                FailureClass::of_grok_auth_error(&e),
+                FailureClass::Configuration
+            );
         }
     }
 
