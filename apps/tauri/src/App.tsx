@@ -51,8 +51,12 @@ function agentLabel(a: string) {
 
 /** Session window labels (Claude 5h / Codex ~5h). */
 const SESSION_USAGE_LABELS = new Set(["5h"]);
-/** Longer pool labels (Claude 7d / Codex weekly / Grok monthly). */
-const WEEK_USAGE_LABELS = new Set(["7d", "weekly", "30d", "mo", "month"]);
+/** Weekly-only pool labels. Deliberately excludes monthly labels — see issue #7. */
+const WEEK_USAGE_LABELS = new Set(["7d", "weekly"]);
+/** Monthly-only pool labels (legacy Grok fallback, Claude 30d, etc.). */
+const MONTH_USAGE_LABELS = new Set(["30d", "mo", "month", "monthly"]);
+/** Backend reported a pool but couldn't identify its period (never guessed as weekly). */
+const GENERIC_USAGE_LABELS = new Set(["usage", "period"]);
 
 function usageWindowPct(
   usage: AgentUsage | undefined,
@@ -63,6 +67,36 @@ function usageWindowPct(
     return Math.round(w.remaining_pct);
   }
   return null;
+}
+
+/**
+ * The long-pool (non-session) percentage plus the label it should be displayed with,
+ * derived from the actual window the backend returned — never guessed from provider
+ * identity. Selection order: weekly > monthly > generic > none.
+ */
+function usagePoolPct(usage: AgentUsage | undefined): {
+  pct: number | null;
+  label: string;
+} {
+  const weekly = usageWindowPct(usage, WEEK_USAGE_LABELS);
+  if (weekly != null) return { pct: weekly, label: "Weekly" };
+  const monthly = usageWindowPct(usage, MONTH_USAGE_LABELS);
+  if (monthly != null) return { pct: monthly, label: "Monthly" };
+  const generic = usageWindowPct(usage, GENERIC_USAGE_LABELS);
+  if (generic != null) return { pct: generic, label: "Usage" };
+  return { pct: null, label: "" };
+}
+
+/** `fetched_at` (unix seconds) → a human-readable local timestamp for tooltips. */
+function formatUsageTime(unixSec: number | undefined): string {
+  if (unixSec == null || !Number.isFinite(unixSec) || unixSec <= 0) {
+    return "unknown time";
+  }
+  try {
+    return new Date(unixSec * 1000).toLocaleString();
+  } catch {
+    return "unknown time";
+  }
 }
 
 function usageTitleFor(usage: AgentUsage | undefined, id: AgentId): string {
@@ -76,58 +110,68 @@ function usageTitleFor(usage: AgentUsage | undefined, id: AgentId): string {
     const detail = usage.detail ? ` (${usage.detail})` : "";
     return `${agentLabel(id)}: usage error${detail}`;
   }
+  // "ok" or "stale": render the windows (for stale these are the last-good values).
   const parts = (usage.windows ?? []).map((w) => {
     const pct = Math.round(w.remaining_pct);
-    if (w.label === "7d" || w.label === "weekly") return `Weekly ${pct}%`;
+    if (WEEK_USAGE_LABELS.has(w.label)) return `Weekly ${pct}%`;
     if (w.label === "5h") return `5h ${pct}%`;
-    if (w.label === "30d" || w.label === "mo" || w.label === "month") {
-      return `Monthly ${pct}%`;
-    }
-    return `${w.label} ${pct}%`;
+    if (MONTH_USAGE_LABELS.has(w.label)) return `Monthly ${pct}%`;
+    // Unrecognized period (backend already refused to guess weekly/monthly).
+    return `Usage ${pct}%`;
   });
+  let base: string;
   if (parts.length === 0) {
     const pct =
       usage.primary_pct != null && Number.isFinite(usage.primary_pct)
         ? Math.round(usage.primary_pct)
         : null;
-    return pct != null
-      ? `${agentLabel(id)}: ${pct}%`
-      : `${agentLabel(id)}: usage unknown`;
+    base = pct != null ? `${agentLabel(id)}: ${pct}%` : `${agentLabel(id)}: usage unknown`;
+  } else {
+    base = `${agentLabel(id)}: ${parts.join(" · ")}`;
   }
-  return `${agentLabel(id)}: ${parts.join(" · ")}`;
+  // Surface freshness / fallback context in the tooltip. For stale, always note the last
+  // successful update time; the backend detail carries the (sanitized) current failure and,
+  // on a legacy-monthly fallback, the "weekly credits unavailable" explanation.
+  const notes: string[] = [];
+  if (usage.status === "stale") {
+    notes.push(`stale — last updated ${formatUsageTime(usage.fetched_at)}`);
+  }
+  if (usage.detail) notes.push(usage.detail);
+  return notes.length ? `${base} · ${notes.join(" · ")}` : base;
 }
 
-/** Compact pill text: "1%·63%" = session · week when both exist. */
+/** Compact pill text: "1%·63%" = session · long-pool when both exist. */
 function usageCompactText(usage: AgentUsage | undefined): {
   text: string;
   sessionPct: number | null;
-  weekPct: number | null;
+  /** The long pool's percentage — weekly, monthly, or generic; see usagePoolPct(). */
+  poolPct: number | null;
   warnPct: number | null;
 } {
   const sessionPct = usageWindowPct(usage, SESSION_USAGE_LABELS);
-  const weekPct = usageWindowPct(usage, WEEK_USAGE_LABELS);
+  const poolPct = usagePoolPct(usage).pct;
   const primary =
     usage?.primary_pct != null && Number.isFinite(usage.primary_pct)
       ? Math.round(usage.primary_pct)
       : null;
 
   let text = "—";
-  if (sessionPct != null && weekPct != null) {
+  if (sessionPct != null && poolPct != null) {
     // Compact dual: session · longer-pool (no letter prefixes).
-    text = `${sessionPct}·${weekPct}%`;
+    text = `${sessionPct}·${poolPct}%`;
   } else if (sessionPct != null) {
     text = `${sessionPct}%`;
-  } else if (weekPct != null) {
-    text = `${weekPct}%`;
+  } else if (poolPct != null) {
+    text = `${poolPct}%`;
   } else if (primary != null) {
     text = `${primary}%`;
   }
 
-  const candidates = [sessionPct, weekPct, primary].filter(
+  const candidates = [sessionPct, poolPct, primary].filter(
     (n): n is number => n != null,
   );
   const warnPct = candidates.length ? Math.min(...candidates) : null;
-  return { text, sessionPct, weekPct, warnPct };
+  return { text, sessionPct, poolPct, warnPct };
 }
 
 function statusLabel(s: Session) {
@@ -512,7 +556,7 @@ export default function App() {
               MAX_SESSION_PIP_COLUMNS,
             );
             const usage = usageByAgent[id];
-            const { text: usageText, sessionPct, weekPct, warnPct } =
+            const { text: usageText, sessionPct, poolPct, warnPct } =
               usageCompactText(usage);
             const usageTitle = usageTitleFor(usage, id);
             const statusTitle =
@@ -520,24 +564,27 @@ export default function App() {
                 ? sessionPipSummary(sessionPips)
                 : pipStateLabel(st);
             const label = `${agentLabel(id)}: ${statusTitle}; ${usageTitle}`;
+            // Stale: last-good values kept but marked with a "~" symbol (never color
+            // alone) so the reading isn't mistaken for fresh. See issue #10.
+            const isStaleUsage = usage?.status === "stale";
+            const staleMark = isStaleUsage ? "~" : "";
             const usageClass =
-              warnPct == null
+              (warnPct == null
                 ? "unknown"
                 : warnPct <= 0
                   ? "empty"
                   : warnPct < 20
                     ? "low"
-                    : "";
+                    : "") + (isStaleUsage ? " stale" : "");
             // Dual (5h + longer pool) stacks; single value (Codex/Grok) is centered.
-            const isDualUsage = sessionPct != null && weekPct != null;
-            const usageTop = isDualUsage
-              ? `${sessionPct}%`
-              : sessionPct != null
-                ? `${sessionPct}%`
-                : weekPct != null
-                  ? `${weekPct}%`
+            const isDualUsage = sessionPct != null && poolPct != null;
+            const usageTop =
+              sessionPct != null
+                ? `${staleMark}${sessionPct}%`
+                : poolPct != null
+                  ? `${staleMark}${poolPct}%`
                   : usageText;
-            const usageBottom = isDualUsage ? `${weekPct}%` : null;
+            const usageBottom = isDualUsage ? `${staleMark}${poolPct}%` : null;
             const pipsClass =
               pipItems.length > 3
                 ? "cap-pips many"
@@ -788,23 +835,18 @@ export default function App() {
                       if (u.status === "unknown") return "Usage unknown";
                       if (u.status === "error") return "Usage error — hover for detail";
                       const sessionPct = usageWindowPct(u, SESSION_USAGE_LABELS);
-                      const weekPct = usageWindowPct(u, WEEK_USAGE_LABELS);
+                      const pool = usagePoolPct(u);
                       const bits: string[] = [];
                       if (sessionPct != null) bits.push(`5h ${sessionPct}%`);
-                      if (weekPct != null) {
-                        const longLabel =
-                          openRow.id === "grok" ||
-                          (u.windows ?? []).some((w) =>
-                            ["30d", "mo", "month"].includes(w.label),
-                          )
-                            ? "Monthly"
-                            : "Weekly";
-                        bits.push(`${longLabel} ${weekPct}%`);
+                      if (pool.pct != null) {
+                        bits.push(`${pool.label} ${pool.pct}%`);
                       }
                       if (bits.length === 0 && u.primary_pct != null) {
                         bits.push(`${Math.round(u.primary_pct)}%`);
                       }
-                      return bits.length ? bits.join(" · ") : "No usage windows";
+                      const body = bits.length ? bits.join(" · ") : "No usage windows";
+                      // Explicit, non-color stale marker; hover the row for the full reason.
+                      return u.status === "stale" ? `${body} · stale (hover)` : body;
                     })()}
                   </div>
                 </div>
@@ -915,19 +957,13 @@ export default function App() {
                     <div className="s">
                       {(() => {
                         const u = usageByAgent[a.id];
-                        const { sessionPct, weekPct } = usageCompactText(u);
-                        const longLabel =
-                          a.id === "grok" ||
-                          (u?.windows ?? []).some((w) =>
-                            ["30d", "mo", "month"].includes(w.label),
-                          )
-                            ? "Monthly"
-                            : "Weekly";
-                        if (sessionPct != null && weekPct != null) {
-                          return `5h ${sessionPct}% · ${longLabel} ${weekPct}%`;
+                        const { sessionPct } = usageCompactText(u);
+                        const pool = usagePoolPct(u);
+                        if (sessionPct != null && pool.pct != null) {
+                          return `5h ${sessionPct}% · ${pool.label} ${pool.pct}%`;
                         }
                         if (sessionPct != null) return `5h ${sessionPct}%`;
-                        if (weekPct != null) return `${longLabel} ${weekPct}%`;
+                        if (pool.pct != null) return `${pool.label} ${pool.pct}%`;
                         return usageTitleFor(u, a.id);
                       })()}
                     </div>
