@@ -578,9 +578,8 @@ export default function App() {
                     : "") + (isStaleUsage ? " stale" : "");
             // Dual (5h + longer pool) stacks; single value (Codex/Grok) is centered.
             const isDualUsage = sessionPct != null && poolPct != null;
-            const usageTop = isDualUsage
-              ? `${staleMark}${sessionPct}%`
-              : sessionPct != null
+            const usageTop =
+              sessionPct != null
                 ? `${staleMark}${sessionPct}%`
                 : poolPct != null
                   ? `${staleMark}${poolPct}%`

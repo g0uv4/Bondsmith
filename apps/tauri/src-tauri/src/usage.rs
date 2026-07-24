@@ -798,6 +798,16 @@ fn http_get(url: &str, headers: &[(&str, &str)]) -> HttpOutcome {
 /// parameter (rather than always `GROK_RESPONSE_MAX_BYTES`) purely so tests can use a
 /// small cap without transferring 64 KiB of fixture data.
 fn grok_http_get_bounded(url: &str, headers: &[(&str, &str)], max_bytes: u64) -> HttpOutcome {
+    // Never send the bearer token over plaintext. Real endpoints are https:// constants; a
+    // loopback http listener is permitted solely so the size/redirect mechanics can be
+    // exercised in unit tests without a TLS certificate (those requests carry no token).
+    let scheme_ok = url.starts_with("https://")
+        || url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://[::1]")
+        || url.starts_with("http://localhost");
+    if !scheme_ok {
+        return HttpOutcome::Transport("refusing non-https url".into());
+    }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(HTTP_TIMEOUT)
         .timeout(HTTP_TIMEOUT)
@@ -854,15 +864,40 @@ fn sanitize_grok_header_value(v: &str) -> Option<&str> {
 /// (ADR-006 in the originating spec): an invented "looks official" version is worse than
 /// omitting the header, since it could hide a real client/server contract mismatch.
 fn grok_client_version() -> Option<String> {
-    let output = std::process::Command::new("grok")
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("grok")
         .arg("--version")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !output.status.success() {
+
+    // Bounded wait: a hung `grok` binary must not block the whole usage probe. Poll for
+    // exit and, on timeout, kill the child rather than leaving it (and us) stuck.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => return None,
+        }
+    };
+    if !exited_ok {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let first_line = text.lines().next().unwrap_or("").trim();
+
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut out);
+    }
+    let first_line = out.lines().next().unwrap_or("").trim();
     sanitize_grok_header_value(first_line).map(|s| s.to_string())
 }
 
@@ -952,7 +987,15 @@ fn fetch_claude_usage_body(token: &str) -> HttpOutcome {
     )
 }
 
-fn probe_claude(home: &Path) -> AgentUsage {
+fn probe_claude(home: &Path) -> ProbeResult {
+    let usage = probe_claude_usage(home);
+    ProbeResult {
+        failure: coarse_probe_failure(&usage),
+        usage,
+    }
+}
+
+fn probe_claude_usage(home: &Path) -> AgentUsage {
     let token = match ensure_claude_access_token(home) {
         Ok(t) => t,
         Err(e) if e.contains("not signed in") => return unknown("claude", &e),
@@ -990,7 +1033,15 @@ fn probe_claude(home: &Path) -> AgentUsage {
     }
 }
 
-fn probe_codex(home: &Path) -> AgentUsage {
+fn probe_codex(home: &Path) -> ProbeResult {
+    let usage = probe_codex_usage(home);
+    ProbeResult {
+        failure: coarse_probe_failure(&usage),
+        usage,
+    }
+}
+
+fn probe_codex_usage(home: &Path) -> AgentUsage {
     let Some((access, account)) = codex_tokens(home) else {
         return unknown("codex", "not signed in");
     };
@@ -1137,24 +1188,16 @@ fn fetch_fresh(prev: Option<&UsageSnapshot>, now_unix: i64) -> UsageSnapshot {
         }
     };
 
-    // Sequential probes with short timeouts; total budget ~24s worst case.
-    let claude = probe_claude(&home);
-    let claude_failure = coarse_probe_failure(&claude);
-    let codex = probe_codex(&home);
-    let codex_failure = coarse_probe_failure(&codex);
-    let grok = probe_grok(&home);
+    // Sequential probes with short timeouts; total budget ~24s worst case. Each carries its
+    // own FailureClass so the stale merge is decided per-provider.
+    let probes = [probe_claude(&home), probe_codex(&home), probe_grok(&home)];
 
-    let fresh: Vec<(AgentUsage, Option<FailureClass>)> = vec![
-        (claude, claude_failure),
-        (codex, codex_failure),
-        (grok.usage, grok.failure),
-    ];
-
-    let agents = fresh
+    let agents = probes
         .into_iter()
-        .map(|(usage, failure)| {
-            let previous = prev.and_then(|p| p.agents.iter().find(|a| a.source == usage.source));
-            merge_agent_usage_at(previous, usage, failure, now_unix)
+        .map(|pr| {
+            let previous =
+                prev.and_then(|p| p.agents.iter().find(|a| a.source == pr.usage.source));
+            merge_agent_usage_at(previous, pr.usage, pr.failure, now_unix)
         })
         .collect();
 
@@ -1519,6 +1562,32 @@ mod tests {
     }
 
     #[test]
+    fn merge_recache_does_not_extend_stale_window_scripted_timeline() {
+        // Literal spec timeline: success at T0; transient failure at T0+10m produces Stale
+        // (this is what gets re-cached, e.g. at T0+12m); a further failure at T0+31m, using
+        // that re-cached Stale as `previous`, must still expire to Error because the TTL is
+        // measured from the preserved original fetched_at (T0), not the re-cache time.
+        let orig = ok_reading("grok", 42.0, T0);
+        let stale_at_10 = merge_agent_usage_at(
+            Some(&orig),
+            err("grok", "status 500"),
+            Some(FailureClass::Transient),
+            T0 + 10 * 60,
+        );
+        assert_eq!(stale_at_10.status, UsageStatus::Stale);
+        assert_eq!(stale_at_10.fetched_at, T0);
+
+        let at_31 = merge_agent_usage_at(
+            Some(&stale_at_10),
+            err("grok", "status 500"),
+            Some(FailureClass::Transient),
+            T0 + 31 * 60,
+        );
+        assert_eq!(at_31.status, UsageStatus::Error);
+        assert!(at_31.primary_pct.is_none());
+    }
+
+    #[test]
     fn merge_auth_and_config_failures_never_reuse_stale() {
         let prev = ok_reading("grok", 42.0, T0);
         for class in [FailureClass::Authentication, FailureClass::Configuration] {
@@ -1801,6 +1870,24 @@ mod tests {
         ] {
             assert_eq!(FailureClass::of_grok_auth_error(&e), FailureClass::Configuration);
         }
+    }
+
+    #[test]
+    fn grok_bounded_get_transport_error_does_not_echo_header_values() {
+        // Nothing is listening on this reserved port → a Transport error. A passed header
+        // value (here a fake token canary) must never appear in the sanitized error string.
+        let canary = "sk-CANARY-header-token-do-not-leak";
+        let outcome =
+            grok_http_get_bounded("http://127.0.0.1:1", &[("Authorization", canary)], 1024);
+        if let HttpOutcome::Transport(e) = &outcome {
+            assert!(!e.contains(canary), "transport error leaked a header value");
+        }
+    }
+
+    #[test]
+    fn grok_bounded_get_refuses_non_https_public_url() {
+        let outcome = grok_http_get_bounded("http://cli-chat-proxy.grok.com/v1/billing", &[], 1024);
+        assert!(matches!(outcome, HttpOutcome::Transport(_)));
     }
 
     #[test]
