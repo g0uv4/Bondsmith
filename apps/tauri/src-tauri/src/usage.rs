@@ -17,7 +17,11 @@ const CLAUDE_USER_AGENT: &str = "claude-code/2.1.212";
 const CODEX_USER_AGENT: &str = "Bondsmiths/0.1";
 /// Grok Build CLI chat proxy (same host the TUI uses for billing).
 const GROK_USER_AGENT: &str = "grok-cli";
-const GROK_BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing";
+/// Current-period (typically weekly) shared-pool usage. Preferred source — see issue #7.
+const GROK_BILLING_CREDITS_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
+/// Deprecated monthly billing pool. Only used when the credits endpoint's contract is
+/// explicitly unsupported (400/404), or when a credits response has no new-schema fields.
+const GROK_BILLING_LEGACY_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -105,6 +109,25 @@ fn json_num(v: &serde_json::Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_i64().map(|i| i as f64))
         .or_else(|| v.as_u64().map(|u| u as f64))
+}
+
+/// True when a Grok `creditUsagePercent` value is representable and in the valid range.
+/// JSON itself cannot encode NaN/Infinity, but this is unit-tested directly against those
+/// values too since a future transport (or a hand-built `serde_json::Value`) could carry one.
+fn valid_credit_pct(v: f64) -> bool {
+    v.is_finite() && (0.0..=100.0).contains(&v)
+}
+
+/// `currentPeriod.type` -> canonical window label. Unknown/missing period types must not be
+/// guessed as weekly — they fall back to a neutral "usage" label instead.
+fn canonical_grok_period_label(period_type: &str) -> &'static str {
+    if period_type.contains("WEEKLY") {
+        "weekly"
+    } else if period_type.contains("MONTHLY") {
+        "monthly"
+    } else {
+        "usage"
+    }
 }
 
 fn unknown(source: &str, detail: &str) -> AgentUsage {
@@ -254,11 +277,54 @@ pub fn parse_codex_wham_usage_json(body: &str) -> Result<AgentUsage, String> {
     })
 }
 
-/// Grok Build `cli-chat-proxy .../v1/billing` JSON → AgentUsage (monthly pool).
+/// Grok Build `cli-chat-proxy .../v1/billing` JSON → AgentUsage.
+///
+/// Prefers `config.creditUsagePercent` + `config.currentPeriod` — the current billing-period
+/// shared pool, typically weekly on unified-billing accounts. Falls back to the deprecated
+/// `monthlyLimit`/`used` fields only when the new fields are absent from the response, so a
+/// credits-endpoint response that happens to retain legacy fields for compatibility does not
+/// get reported as monthly. See issue #7: the previous parser only ever read the legacy
+/// monthly fields, so Bondsmiths reported "month remaining" even when the account's real
+/// constraint was a much-more-depleted weekly pool.
 pub fn parse_grok_billing_json(body: &str) -> Result<AgentUsage, String> {
     let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("json: {e}"))?;
     let cfg = v.get("config").ok_or_else(|| "no config".to_string())?;
 
+    if let Some(raw) = cfg.get("creditUsagePercent") {
+        let used = json_num(raw).ok_or_else(|| "creditUsagePercent not numeric".to_string())?;
+        if !valid_credit_pct(used) {
+            return Err(format!("creditUsagePercent out of range: {used}"));
+        }
+        let remaining = clamp_pct(100.0 - used);
+
+        let period = cfg.get("currentPeriod");
+        let period_type = period
+            .and_then(|p| p.get("type"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let label = canonical_grok_period_label(period_type);
+        let resets = period
+            .and_then(|p| p.get("end"))
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string());
+
+        return Ok(AgentUsage {
+            source: "grok".into(),
+            status: UsageStatus::Ok,
+            primary_pct: Some(remaining),
+            windows: vec![UsageWindow {
+                label: label.into(),
+                remaining_pct: remaining,
+                resets_at: resets,
+            }],
+            detail: (label == "usage")
+                .then(|| "unrecognized billing period type".to_string()),
+            fetched_at: now_unix(),
+        });
+    }
+
+    // Legacy fallback: deprecated monthly billing fields only reached when the response has
+    // no creditUsagePercent at all. Always canonicalized as "monthly" — never "30d".
     let limit = cfg
         .pointer("/monthlyLimit/val")
         .and_then(json_num)
@@ -275,7 +341,7 @@ pub fn parse_grok_billing_json(body: &str) -> Result<AgentUsage, String> {
 
     let remaining = remaining_from_amount(used, limit);
     let windows = vec![UsageWindow {
-        label: "30d".into(),
+        label: "monthly".into(),
         remaining_pct: remaining,
         resets_at: resets,
     }];
@@ -285,7 +351,7 @@ pub fn parse_grok_billing_json(body: &str) -> Result<AgentUsage, String> {
         status: UsageStatus::Ok,
         primary_pct: Some(remaining),
         windows,
-        detail: None,
+        detail: Some("legacy monthly billing fallback (weekly credits unavailable)".into()),
         fetched_at: now_unix(),
     })
 }
@@ -766,21 +832,14 @@ fn probe_codex(home: &Path) -> AgentUsage {
     }
 }
 
-fn probe_grok(home: &Path) -> AgentUsage {
-    let credential = match grok_credential(home) {
-        Ok(c) => c,
-        Err(e) => return unknown("grok", e.message()),
-    };
-    let auth = format!("Bearer {}", credential.access_token);
-    match http_get(
-        GROK_BILLING_URL,
-        &[
-            ("Accept", "application/json"),
-            ("User-Agent", GROK_USER_AGENT),
-            ("Authorization", auth.as_str()),
-        ],
-    ) {
-        HttpOutcome::Ok(body) => parse_grok_billing_json(&body).unwrap_or_else(|e| err("grok", &e)),
+/// Turn one Grok billing HTTP outcome into `AgentUsage` — either the parsed body or a
+/// sanitized error. Shared by the primary credits request and the legacy fallback so the
+/// two call sites in `probe_grok` don't duplicate the same status/transport handling.
+fn interpret_grok_billing_outcome(outcome: HttpOutcome) -> AgentUsage {
+    match outcome {
+        HttpOutcome::Ok(body) => {
+            parse_grok_billing_json(&body).unwrap_or_else(|e| err("grok", &e))
+        }
         HttpOutcome::Status(401) | HttpOutcome::Status(403) => {
             err("grok", "auth expired; re-login via Grok Build (`grok`)")
         }
@@ -788,6 +847,27 @@ fn probe_grok(home: &Path) -> AgentUsage {
         HttpOutcome::Status(s) => err("grok", &format!("status {s}")),
         HttpOutcome::Transport(e) => err("grok", &e),
     }
+}
+
+fn probe_grok(home: &Path) -> AgentUsage {
+    let credential = match grok_credential(home) {
+        Ok(c) => c,
+        Err(e) => return unknown("grok", e.message()),
+    };
+    let auth = format!("Bearer {}", credential.access_token);
+    let headers = [
+        ("Accept", "application/json"),
+        ("User-Agent", GROK_USER_AGENT),
+        ("Authorization", auth.as_str()),
+    ];
+
+    let primary = http_get(GROK_BILLING_CREDITS_URL, &headers);
+    // Credits endpoint contract not supported (older account/build) — fall back once.
+    // Every other outcome (401/403/429/5xx/timeout) resolves without a second request.
+    if matches!(primary, HttpOutcome::Status(400) | HttpOutcome::Status(404)) {
+        return interpret_grok_billing_outcome(http_get(GROK_BILLING_LEGACY_URL, &headers));
+    }
+    interpret_grok_billing_outcome(primary)
 }
 
 fn merge_prefer_ok(prev: &UsageSnapshot, next: UsageSnapshot) -> UsageSnapshot {
@@ -905,6 +985,8 @@ mod tests {
         assert!((remaining_from_amount(10.0, 0.0) - 0.0).abs() < 1e-6);
     }
 
+    // --- legacy monthly fallback (no creditUsagePercent in the response) ---
+
     #[test]
     fn parse_grok_billing_sample() {
         let body = r#"{
@@ -920,11 +1002,28 @@ mod tests {
         assert_eq!(u.source, "grok");
         assert_eq!(u.status, UsageStatus::Ok);
         assert!((u.primary_pct.unwrap() - 80.0).abs() < 1e-6);
-        assert_eq!(u.windows[0].label, "30d");
+        // Legacy pool is always canonicalized as "monthly" — never "30d" and never "weekly".
+        assert_eq!(u.windows[0].label, "monthly");
         assert_eq!(
             u.windows[0].resets_at.as_deref(),
             Some("2026-08-01T00:00:00+00:00")
         );
+        assert!(u.detail.is_some(), "legacy fallback must be explicitly labeled in detail");
+    }
+
+    #[test]
+    fn parse_grok_legacy_monthly_3000_of_15000_is_80_percent() {
+        // Exact fixture from the spec: used=3000, limit=15000 -> 80% remaining, monthly.
+        let body = r#"{
+          "config": {
+            "monthlyLimit": {"val": 15000},
+            "used": {"val": 3000},
+            "billingPeriodEnd": "2026-07-31T00:00:00Z"
+          }
+        }"#;
+        let u = parse_grok_billing_json(body).unwrap();
+        assert_eq!(u.windows[0].label, "monthly");
+        assert!((u.primary_pct.unwrap() - 80.0).abs() < 1e-6);
     }
 
     #[test]
@@ -938,6 +1037,117 @@ mod tests {
         }"#;
         let u = parse_grok_billing_json(body).unwrap();
         assert!((u.primary_pct.unwrap() - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_grok_legacy_denominator_edge_cases_never_panic() {
+        let cases: &[(&str, bool)] = &[
+            // (body, expect_ok)
+            (r#"{"config":{"monthlyLimit":{"val":0},"used":{"val":5},"billingPeriodEnd":"x"}}"#, true),
+            (r#"{"config":{"monthlyLimit":{"val":-100},"used":{"val":5},"billingPeriodEnd":"x"}}"#, true),
+            (r#"{"config":{"used":{"val":5},"billingPeriodEnd":"x"}}"#, false),
+            (r#"{"config":{"monthlyLimit":{"val":100},"billingPeriodEnd":"x"}}"#, false),
+            (r#"{"config":{"monthlyLimit":{"val":"lots"},"used":{"val":5}}}"#, false),
+            (r#"{"config":{"monthlyLimit":{"val":100},"used":{"val":250}}}"#, true),
+        ];
+        for (body, expect_ok) in cases {
+            let result = parse_grok_billing_json(body);
+            assert_eq!(result.is_ok(), *expect_ok, "body={body}");
+            if let Ok(u) = result {
+                assert!(u.primary_pct.unwrap().is_finite());
+                assert!((0.0..=100.0).contains(&u.primary_pct.unwrap()));
+            }
+        }
+    }
+
+    // --- current-period credits schema (preferred) ---
+
+    #[test]
+    fn parse_grok_weekly_credits_42_5_percent_used() {
+        let body = r#"{
+          "config": {
+            "creditUsagePercent": 42.5,
+            "currentPeriod": {
+              "type": "USAGE_PERIOD_TYPE_WEEKLY",
+              "start": "2026-06-01T00:00:00Z",
+              "end": "2026-06-08T00:00:00Z"
+            }
+          }
+        }"#;
+        let u = parse_grok_billing_json(body).unwrap();
+        assert_eq!(u.windows[0].label, "weekly");
+        assert!((u.primary_pct.unwrap() - 57.5).abs() < 1e-6);
+        assert_eq!(u.windows[0].resets_at.as_deref(), Some("2026-06-08T00:00:00Z"));
+        assert!(u.detail.is_none());
+    }
+
+    #[test]
+    fn parse_grok_credits_boundary_values() {
+        let zero_used = r#"{"config":{"creditUsagePercent":0,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY"}}}"#;
+        let full_used = r#"{"config":{"creditUsagePercent":100,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY"}}}"#;
+        assert!((parse_grok_billing_json(zero_used).unwrap().primary_pct.unwrap() - 100.0).abs() < 1e-6);
+        assert!((parse_grok_billing_json(full_used).unwrap().primary_pct.unwrap() - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_grok_credits_rejects_invalid_percent() {
+        let cases = [
+            r#"{"config":{"creditUsagePercent":-0.1}}"#,
+            r#"{"config":{"creditUsagePercent":100.1}}"#,
+            r#"{"config":{"creditUsagePercent":"forty"}}"#,
+            r#"{"config":{"creditUsagePercent":null}}"#,
+        ];
+        for body in cases {
+            assert!(parse_grok_billing_json(body).is_err(), "body={body}");
+        }
+    }
+
+    #[test]
+    fn valid_credit_pct_rejects_non_finite() {
+        assert!(!valid_credit_pct(f64::NAN));
+        assert!(!valid_credit_pct(f64::INFINITY));
+        assert!(!valid_credit_pct(f64::NEG_INFINITY));
+        assert!(!valid_credit_pct(-0.1));
+        assert!(!valid_credit_pct(100.1));
+        assert!(valid_credit_pct(0.0));
+        assert!(valid_credit_pct(100.0));
+    }
+
+    #[test]
+    fn parse_grok_unknown_period_type_is_not_guessed_as_weekly() {
+        let body = r#"{
+          "config": {
+            "creditUsagePercent": 30,
+            "currentPeriod": {"type": "USAGE_PERIOD_TYPE_UNSPECIFIED"}
+          }
+        }"#;
+        let u = parse_grok_billing_json(body).unwrap();
+        assert_eq!(u.windows[0].label, "usage");
+        assert!((u.primary_pct.unwrap() - 70.0).abs() < 1e-6);
+        assert!(u.detail.is_some());
+
+        let missing_period = r#"{"config":{"creditUsagePercent":30}}"#;
+        let u2 = parse_grok_billing_json(missing_period).unwrap();
+        assert_eq!(u2.windows[0].label, "usage");
+    }
+
+    #[test]
+    fn parse_grok_new_field_wins_over_legacy_when_both_present() {
+        // credits=80 used -> 20% remaining; legacy would say 80% remaining. New field must win.
+        let body = r#"{
+          "config": {
+            "creditUsagePercent": 80,
+            "currentPeriod": {
+              "type": "USAGE_PERIOD_TYPE_WEEKLY",
+              "end": "2026-06-08T00:00:00Z"
+            },
+            "monthlyLimit": {"val": 10000},
+            "used": {"val": 2000}
+          }
+        }"#;
+        let u = parse_grok_billing_json(body).unwrap();
+        assert_eq!(u.windows[0].label, "weekly");
+        assert!((u.primary_pct.unwrap() - 20.0).abs() < 1e-6);
     }
 
     #[test]
