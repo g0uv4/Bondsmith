@@ -52,6 +52,9 @@ const GROK_RESPONSE_MAX_BYTES: u64 = 64 * 1024;
 #[serde(rename_all = "snake_case")]
 pub enum UsageStatus {
     Ok,
+    /// Last real success, kept temporarily because the current probe hit a transient
+    /// failure. Bounded by `STALE_TTL` from the original `fetched_at`. See issue #10.
+    Stale,
     Unknown,
     Error,
     Unsupported,
@@ -881,7 +884,6 @@ enum FailureClass {
     Protocol,
 }
 
-#[allow(dead_code)] // consumed by the stale/cache rewrite in issue #10
 impl FailureClass {
     fn of_http_outcome(outcome: &HttpOutcome) -> Option<Self> {
         match outcome {
@@ -904,6 +906,35 @@ impl FailureClass {
         // Every current variant (NotSignedIn / MissingUserId / Ambiguous) is a local
         // credential-configuration problem, not a transient server condition.
         FailureClass::Configuration
+    }
+
+    /// Whether a failure of this class may temporarily bridge to the last good reading as
+    /// `Stale`. Authentication and Configuration must not — showing an old percentage after
+    /// a 401 or an ambiguous-credential error would misrepresent a genuinely broken state.
+    fn allows_stale(self) -> bool {
+        matches!(
+            self,
+            FailureClass::Transient | FailureClass::Protocol | FailureClass::UnsupportedContract
+        )
+    }
+}
+
+/// A probe's result plus how its failure (if any) should be treated by the stale merge.
+/// `failure` is `None` exactly when `usage.status == Ok`.
+struct ProbeResult {
+    usage: AgentUsage,
+    failure: Option<FailureClass>,
+}
+
+/// Coarse failure classification for Claude/Codex, which don't carry the precise
+/// `FailureClass` the Grok adapter produces. Preserves their prior "keep last good on a
+/// fetch error" behavior (now as explicit, TTL-bounded `Stale`): only an `Error` bridges;
+/// `Unknown`/`Unsupported` (e.g. "not signed in") never did and still don't.
+fn coarse_probe_failure(u: &AgentUsage) -> Option<FailureClass> {
+    match u.status {
+        UsageStatus::Ok => None,
+        UsageStatus::Error => Some(FailureClass::Transient),
+        _ => Some(FailureClass::Configuration),
     }
 }
 
@@ -1000,10 +1031,15 @@ fn interpret_grok_billing_outcome(outcome: HttpOutcome) -> AgentUsage {
     }
 }
 
-fn probe_grok(home: &Path) -> AgentUsage {
+fn probe_grok(home: &Path) -> ProbeResult {
     let credential = match grok_credential(home) {
         Ok(c) => c,
-        Err(e) => return unknown("grok", e.message()),
+        Err(e) => {
+            return ProbeResult {
+                usage: unknown("grok", e.message()),
+                failure: Some(FailureClass::of_grok_auth_error(&e)),
+            }
+        }
     };
 
     let auth = format!("Bearer {}", credential.access_token);
@@ -1028,43 +1064,66 @@ fn probe_grok(home: &Path) -> AgentUsage {
     let primary = grok_http_get_bounded(GROK_BILLING_CREDITS_URL, &headers, GROK_RESPONSE_MAX_BYTES);
     // Credits endpoint contract not supported (older account/build) — fall back once.
     // Every other outcome (401/403/429/5xx/timeout/too-large) resolves without a retry.
-    if matches!(primary, HttpOutcome::Status(400) | HttpOutcome::Status(404)) {
-        return interpret_grok_billing_outcome(grok_http_get_bounded(
-            GROK_BILLING_LEGACY_URL,
-            &headers,
-            GROK_RESPONSE_MAX_BYTES,
-        ));
-    }
-    interpret_grok_billing_outcome(primary)
+    let outcome = if matches!(primary, HttpOutcome::Status(400) | HttpOutcome::Status(404)) {
+        grok_http_get_bounded(GROK_BILLING_LEGACY_URL, &headers, GROK_RESPONSE_MAX_BYTES)
+    } else {
+        primary
+    };
+
+    let http_failure = FailureClass::of_http_outcome(&outcome);
+    let usage = interpret_grok_billing_outcome(outcome);
+    // A 2xx body that failed to parse is a protocol failure, not a success.
+    let failure = if usage.status == UsageStatus::Ok {
+        None
+    } else {
+        http_failure.or(Some(FailureClass::Protocol))
+    };
+    ProbeResult { usage, failure }
 }
 
-fn merge_prefer_ok(prev: &UsageSnapshot, next: UsageSnapshot) -> UsageSnapshot {
-    let mut agents = Vec::with_capacity(next.agents.len());
-    for n in next.agents {
-        if n.status == UsageStatus::Ok {
-            agents.push(n);
-            continue;
-        }
-        // Keep last good reading on transient errors (429 / network).
-        if matches!(n.status, UsageStatus::Error) {
-            if let Some(old) = prev
-                .agents
-                .iter()
-                .find(|a| a.source == n.source && a.status == UsageStatus::Ok)
-            {
-                let mut kept = old.clone();
-                let detail = n.detail.unwrap_or_else(|| "error".into());
-                kept.detail = Some(format!("stale ({detail})"));
-                agents.push(kept);
-                continue;
-            }
-        }
-        agents.push(n);
-    }
-    UsageSnapshot { agents }
+/// A human-readable, secret-free note for a stale reading, built from the current probe's
+/// already-sanitized `detail` (provider `err()`/`unknown()` details never contain tokens).
+fn sanitized_stale_detail(current: &AgentUsage) -> String {
+    let reason = current.detail.as_deref().unwrap_or("fetch failed");
+    format!("stale — last update kept; current fetch: {reason}")
 }
 
-fn fetch_fresh(prev: Option<&UsageSnapshot>) -> UsageSnapshot {
+/// Freshness decision for a single provider, per issue #10. Pure: time is injected so the
+/// TTL boundary is testable without sleeping. A fresh success always wins. Otherwise, only a
+/// stale-eligible failure (transient/protocol/unsupported-contract) may bridge to the prior
+/// reading, and only while that reading's *own* last-success time is within `STALE_TTL` —
+/// the bridged copy keeps the original `fetched_at`, so repeated failures can't refresh the
+/// window. Authentication/configuration failures never bridge.
+fn merge_agent_usage_at(
+    previous: Option<&AgentUsage>,
+    current: AgentUsage,
+    failure_class: Option<FailureClass>,
+    now_unix: i64,
+) -> AgentUsage {
+    if current.status == UsageStatus::Ok {
+        return current;
+    }
+    if failure_class.map(FailureClass::allows_stale) != Some(true) {
+        return current;
+    }
+    let Some(old) = previous else {
+        return current;
+    };
+    let has_value = matches!(old.status, UsageStatus::Ok | UsageStatus::Stale)
+        && old.primary_pct.is_some();
+    let within_ttl =
+        now_unix.saturating_sub(old.fetched_at) <= STALE_TTL.as_secs() as i64;
+    if has_value && within_ttl {
+        let mut stale = old.clone();
+        stale.status = UsageStatus::Stale;
+        stale.detail = Some(sanitized_stale_detail(&current));
+        // NB: fetched_at is intentionally preserved from `old` (the last real success).
+        return stale;
+    }
+    current
+}
+
+fn fetch_fresh(prev: Option<&UsageSnapshot>, now_unix: i64) -> UsageSnapshot {
     let home = match home_dir() {
         Some(h) => h,
         None => {
@@ -1080,20 +1139,30 @@ fn fetch_fresh(prev: Option<&UsageSnapshot>) -> UsageSnapshot {
 
     // Sequential probes with short timeouts; total budget ~24s worst case.
     let claude = probe_claude(&home);
+    let claude_failure = coarse_probe_failure(&claude);
     let codex = probe_codex(&home);
+    let codex_failure = coarse_probe_failure(&codex);
     let grok = probe_grok(&home);
 
-    let next = UsageSnapshot {
-        agents: vec![claude, codex, grok],
-    };
-    if let Some(p) = prev {
-        merge_prefer_ok(p, next)
-    } else {
-        next
-    }
+    let fresh: Vec<(AgentUsage, Option<FailureClass>)> = vec![
+        (claude, claude_failure),
+        (codex, codex_failure),
+        (grok.usage, grok.failure),
+    ];
+
+    let agents = fresh
+        .into_iter()
+        .map(|(usage, failure)| {
+            let previous = prev.and_then(|p| p.agents.iter().find(|a| a.source == usage.source));
+            merge_agent_usage_at(previous, usage, failure, now_unix)
+        })
+        .collect();
+
+    UsageSnapshot { agents }
 }
 
-/// Cached usage snapshot for the pill UI.
+/// Cached usage snapshot for the pill UI. The cache is a request throttle only (`CACHE_TTL`);
+/// per-provider freshness / stale bounding lives entirely in `merge_agent_usage_at`.
 pub fn get_usage_snapshot() -> UsageSnapshot {
     {
         let guard = CACHE.lock();
@@ -1105,26 +1174,7 @@ pub fn get_usage_snapshot() -> UsageSnapshot {
     }
 
     let prev = CACHE.lock().as_ref().map(|c| c.snap.clone());
-    // If we still have a recent-enough OK snapshot and are only refreshing,
-    // fetch_fresh may return stale-merged results on 429.
-    let snap = fetch_fresh(prev.as_ref());
-
-    // If everything failed and we have a not-too-old previous snap, keep serving it
-    // without extending forever.
-    let snap = if let Some(p) = prev.as_ref() {
-        let all_bad = snap.agents.iter().all(|a| a.status != UsageStatus::Ok);
-        let prev_has_ok = p.agents.iter().any(|a| a.status == UsageStatus::Ok);
-        if all_bad && prev_has_ok {
-            if let Some(c) = CACHE.lock().as_ref() {
-                if c.at.elapsed() < STALE_TTL {
-                    return c.snap.clone();
-                }
-            }
-        }
-        snap
-    } else {
-        snap
-    };
+    let snap = fetch_fresh(prev.as_ref(), now_unix());
 
     *CACHE.lock() = Some(Cache {
         at: Instant::now(),
@@ -1384,29 +1434,129 @@ mod tests {
         assert!(!access_token_expired(None));
     }
 
-    #[test]
-    fn merge_keeps_ok_on_error() {
-        let prev = UsageSnapshot {
-            agents: vec![AgentUsage {
-                source: "claude".into(),
-                status: UsageStatus::Ok,
-                primary_pct: Some(42.0),
-                windows: vec![],
-                detail: None,
-                fetched_at: 1,
+    // --- stale / freshness merge (issue #10) ---
+
+    const T0: i64 = 1_800_000_000;
+    const TTL: i64 = 30 * 60;
+
+    fn ok_reading(source: &str, pct: f64, fetched_at: i64) -> AgentUsage {
+        AgentUsage {
+            source: source.into(),
+            status: UsageStatus::Ok,
+            primary_pct: Some(pct),
+            windows: vec![UsageWindow {
+                label: "weekly".into(),
+                remaining_pct: pct,
+                resets_at: None,
             }],
-        };
-        let next = UsageSnapshot {
-            agents: vec![err("claude", "rate limited (retry later)")],
-        };
-        let m = merge_prefer_ok(&prev, next);
-        assert_eq!(m.agents[0].status, UsageStatus::Ok);
-        assert!((m.agents[0].primary_pct.unwrap() - 42.0).abs() < 1e-6);
-        assert!(m.agents[0]
-            .detail
-            .as_deref()
-            .unwrap_or("")
-            .contains("stale"));
+            detail: None,
+            fetched_at,
+        }
+    }
+
+    #[test]
+    fn merge_fresh_ok_always_wins_and_replaces_stale() {
+        let prev = ok_reading("grok", 42.0, T0);
+        let fresh = ok_reading("grok", 88.0, T0 + 60);
+        let m = merge_agent_usage_at(Some(&prev), fresh, None, T0 + 60);
+        assert_eq!(m.status, UsageStatus::Ok);
+        assert!((m.primary_pct.unwrap() - 88.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn merge_transient_within_ttl_becomes_stale_keeping_last_success_time() {
+        let prev = ok_reading("grok", 42.0, T0);
+        let cur = err("grok", "status 500");
+        let m = merge_agent_usage_at(
+            Some(&prev),
+            cur,
+            Some(FailureClass::Transient),
+            T0 + 10 * 60,
+        );
+        assert_eq!(m.status, UsageStatus::Stale);
+        assert!((m.primary_pct.unwrap() - 42.0).abs() < 1e-6);
+        assert_eq!(m.fetched_at, T0, "stale must keep the last real success time");
+        assert!(m.detail.as_deref().unwrap_or("").contains("stale"));
+    }
+
+    #[test]
+    fn merge_ttl_boundary_is_inclusive_at_exactly_ttl_and_expires_one_second_later() {
+        let prev = ok_reading("grok", 42.0, T0);
+        // Exactly at TTL: still Stale (inclusive boundary).
+        let at_ttl = merge_agent_usage_at(
+            Some(&prev),
+            err("grok", "status 500"),
+            Some(FailureClass::Transient),
+            T0 + TTL,
+        );
+        assert_eq!(at_ttl.status, UsageStatus::Stale);
+        // One second past TTL: Error, old percentage dropped.
+        let past_ttl = merge_agent_usage_at(
+            Some(&prev),
+            err("grok", "status 500"),
+            Some(FailureClass::Transient),
+            T0 + TTL + 1,
+        );
+        assert_eq!(past_ttl.status, UsageStatus::Error);
+        assert!(past_ttl.primary_pct.is_none());
+    }
+
+    #[test]
+    fn merge_stale_does_not_refresh_its_own_window() {
+        // A prior Stale reading (last success at T0) keeps failing. Even though the Stale
+        // entry itself was produced at T0+10m and re-cached, the TTL is measured from the
+        // preserved fetched_at (T0), so at T0+31m it expires to Error — no self-renewal.
+        let mut stale = ok_reading("grok", 42.0, T0);
+        stale.status = UsageStatus::Stale;
+        let m = merge_agent_usage_at(
+            Some(&stale),
+            err("grok", "status 500"),
+            Some(FailureClass::Transient),
+            T0 + TTL + 60,
+        );
+        assert_eq!(m.status, UsageStatus::Error);
+        assert!(m.primary_pct.is_none());
+    }
+
+    #[test]
+    fn merge_auth_and_config_failures_never_reuse_stale() {
+        let prev = ok_reading("grok", 42.0, T0);
+        for class in [FailureClass::Authentication, FailureClass::Configuration] {
+            let m = merge_agent_usage_at(
+                Some(&prev),
+                err("grok", "auth expired"),
+                Some(class),
+                T0 + 60, // well within TTL
+            );
+            assert_eq!(m.status, UsageStatus::Error, "class {class:?} must not bridge");
+            assert!(m.primary_pct.is_none());
+        }
+    }
+
+    #[test]
+    fn merge_without_prior_reading_returns_the_current_failure() {
+        let m = merge_agent_usage_at(
+            None,
+            err("grok", "status 500"),
+            Some(FailureClass::Transient),
+            T0,
+        );
+        assert_eq!(m.status, UsageStatus::Error);
+    }
+
+    #[test]
+    fn merge_is_per_provider_independent() {
+        // A healthy claude does not keep grok's stale window alive: the merge is called
+        // per-provider against that provider's own previous reading only.
+        let prev_grok = ok_reading("grok", 42.0, T0);
+        // Grok fails past TTL while (elsewhere) claude keeps succeeding.
+        let grok_expired = merge_agent_usage_at(
+            Some(&prev_grok),
+            err("grok", "status 500"),
+            Some(FailureClass::Transient),
+            T0 + TTL + 300,
+        );
+        assert_eq!(grok_expired.status, UsageStatus::Error);
     }
 
     // --- Grok credential selection (issue #8) ---

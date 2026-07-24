@@ -58,7 +58,7 @@ export interface ApplyResult {
   error?: string;
 }
 
-export type UsageStatus = "ok" | "unknown" | "error" | "unsupported";
+export type UsageStatus = "ok" | "stale" | "unknown" | "error" | "unsupported";
 
 export interface UsageWindow {
   label: string;

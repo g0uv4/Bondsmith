@@ -87,6 +87,18 @@ function usagePoolPct(usage: AgentUsage | undefined): {
   return { pct: null, label: "" };
 }
 
+/** `fetched_at` (unix seconds) → a human-readable local timestamp for tooltips. */
+function formatUsageTime(unixSec: number | undefined): string {
+  if (unixSec == null || !Number.isFinite(unixSec) || unixSec <= 0) {
+    return "unknown time";
+  }
+  try {
+    return new Date(unixSec * 1000).toLocaleString();
+  } catch {
+    return "unknown time";
+  }
+}
+
 function usageTitleFor(usage: AgentUsage | undefined, id: AgentId): string {
   if (!usage || usage.status === "unknown") {
     return `${agentLabel(id)}: usage unknown`;
@@ -98,6 +110,7 @@ function usageTitleFor(usage: AgentUsage | undefined, id: AgentId): string {
     const detail = usage.detail ? ` (${usage.detail})` : "";
     return `${agentLabel(id)}: usage error${detail}`;
   }
+  // "ok" or "stale": render the windows (for stale these are the last-good values).
   const parts = (usage.windows ?? []).map((w) => {
     const pct = Math.round(w.remaining_pct);
     if (WEEK_USAGE_LABELS.has(w.label)) return `Weekly ${pct}%`;
@@ -106,16 +119,25 @@ function usageTitleFor(usage: AgentUsage | undefined, id: AgentId): string {
     // Unrecognized period (backend already refused to guess weekly/monthly).
     return `Usage ${pct}%`;
   });
+  let base: string;
   if (parts.length === 0) {
     const pct =
       usage.primary_pct != null && Number.isFinite(usage.primary_pct)
         ? Math.round(usage.primary_pct)
         : null;
-    return pct != null
-      ? `${agentLabel(id)}: ${pct}%`
-      : `${agentLabel(id)}: usage unknown`;
+    base = pct != null ? `${agentLabel(id)}: ${pct}%` : `${agentLabel(id)}: usage unknown`;
+  } else {
+    base = `${agentLabel(id)}: ${parts.join(" · ")}`;
   }
-  return `${agentLabel(id)}: ${parts.join(" · ")}`;
+  // Surface freshness / fallback context in the tooltip. For stale, always note the last
+  // successful update time; the backend detail carries the (sanitized) current failure and,
+  // on a legacy-monthly fallback, the "weekly credits unavailable" explanation.
+  const notes: string[] = [];
+  if (usage.status === "stale") {
+    notes.push(`stale — last updated ${formatUsageTime(usage.fetched_at)}`);
+  }
+  if (usage.detail) notes.push(usage.detail);
+  return notes.length ? `${base} · ${notes.join(" · ")}` : base;
 }
 
 /** Compact pill text: "1%·63%" = session · long-pool when both exist. */
@@ -542,24 +564,28 @@ export default function App() {
                 ? sessionPipSummary(sessionPips)
                 : pipStateLabel(st);
             const label = `${agentLabel(id)}: ${statusTitle}; ${usageTitle}`;
+            // Stale: last-good values kept but marked with a "~" symbol (never color
+            // alone) so the reading isn't mistaken for fresh. See issue #10.
+            const isStaleUsage = usage?.status === "stale";
+            const staleMark = isStaleUsage ? "~" : "";
             const usageClass =
-              warnPct == null
+              (warnPct == null
                 ? "unknown"
                 : warnPct <= 0
                   ? "empty"
                   : warnPct < 20
                     ? "low"
-                    : "";
+                    : "") + (isStaleUsage ? " stale" : "");
             // Dual (5h + longer pool) stacks; single value (Codex/Grok) is centered.
             const isDualUsage = sessionPct != null && poolPct != null;
             const usageTop = isDualUsage
-              ? `${sessionPct}%`
+              ? `${staleMark}${sessionPct}%`
               : sessionPct != null
-                ? `${sessionPct}%`
+                ? `${staleMark}${sessionPct}%`
                 : poolPct != null
-                  ? `${poolPct}%`
+                  ? `${staleMark}${poolPct}%`
                   : usageText;
-            const usageBottom = isDualUsage ? `${poolPct}%` : null;
+            const usageBottom = isDualUsage ? `${staleMark}${poolPct}%` : null;
             const pipsClass =
               pipItems.length > 3
                 ? "cap-pips many"
@@ -819,7 +845,9 @@ export default function App() {
                       if (bits.length === 0 && u.primary_pct != null) {
                         bits.push(`${Math.round(u.primary_pct)}%`);
                       }
-                      return bits.length ? bits.join(" · ") : "No usage windows";
+                      const body = bits.length ? bits.join(" · ") : "No usage windows";
+                      // Explicit, non-color stale marker; hover the row for the full reason.
+                      return u.status === "stale" ? `${body} · stale (hover)` : body;
                     })()}
                   </div>
                 </div>
