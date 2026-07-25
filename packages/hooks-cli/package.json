@@ -9,7 +9,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "start": "tsx src/cli.ts",
-    "test": "powershell -NoProfile -ExecutionPolicy Bypass -File ../../scripts/run-tests.ps1 -Workspace hooks-cli",
+    "test": "node ../../scripts/run-tests.mjs hooks-cli",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {

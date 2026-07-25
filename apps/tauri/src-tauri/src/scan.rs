@@ -20,10 +20,7 @@ pub struct Discovered {
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    crate::paths::home()
 }
 
 fn mtime_ms(p: &Path) -> u128 {

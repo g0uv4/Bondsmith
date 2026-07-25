@@ -28,12 +28,14 @@ apps/desktop/release/
 # Generated Tauri artifacts and installers
 apps/tauri/dist/
 apps/tauri/src-tauri/gen/schemas/
-apps/tauri/src-tauri/bondsmiths-hooks-*.exe
+apps/tauri/src-tauri/bondsmiths-hooks-*
 *.exe
 *.msi
 *.pdb
 *.dmp
 *.zip
+*.dmg
+*.app/
 
 # Local deployment/session artifacts
 **/window.json

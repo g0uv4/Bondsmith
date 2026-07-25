@@ -6,5 +6,6 @@
 # will have schema files for capabilities auto-completion
 /gen/schemas
 
-# Prepared Tauri sidecar, generated from target/<profile>/bondsmiths-hooks.exe
-bondsmiths-hooks-*.exe
+# Prepared Tauri sidecar, generated from target/<profile>/bondsmiths-hooks[.exe].
+# The pattern must stay extension-less so the macOS/Linux sidecar is covered too.
+bondsmiths-hooks-*
