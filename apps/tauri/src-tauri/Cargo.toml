@@ -15,6 +15,15 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 bondsmiths-protocol = { path = "../../../crates/bondsmiths-protocol" }
+# `macos-private-api` stays unconditional (not moved to the macOS-only target
+# section below) even though it only does anything on macOS: tauri-build's
+# feature-allowlist check inspects every `tauri` dependency declaration it
+# finds in Cargo.toml — including target-gated ones, regardless of whether
+# that target matches the host actually building — and fails if any single
+# declaration doesn't match tauri.conf.json's `app.macOSPrivateApi` on its own.
+# Splitting the feature across two declarations fails the check on *both*
+# platforms at once. tauri.conf.json sets macOSPrivateApi: true unconditionally
+# to match; it's a plain bool the non-macOS runtime never reads.
 tauri = { version = "2", features = ["macos-private-api", "tray-icon"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
