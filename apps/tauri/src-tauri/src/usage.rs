@@ -108,9 +108,7 @@ fn now_unix_ms() -> i64 {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
+    crate::paths::home_opt()
 }
 
 fn clamp_pct(v: f64) -> f64 {
@@ -394,6 +392,48 @@ fn credentials_path(home: &Path) -> PathBuf {
     home.join(".claude").join(".credentials.json")
 }
 
+/// Claude Code on macOS stores its OAuth credentials in the login Keychain
+/// under this service name, keyed by the local account name — never in
+/// `.credentials.json` (that path is Windows/Linux only). Reading the wrong
+/// source doesn't error; it just finds nothing, which is why usage silently
+/// showed "unknown" here until this was added.
+#[cfg(target_os = "macos")]
+mod claude_keychain {
+    const SERVICE: &str = "Claude Code-credentials";
+
+    fn account() -> Option<String> {
+        std::env::var("USER").ok().filter(|s| !s.is_empty())
+    }
+
+    pub fn read() -> Option<serde_json::Value> {
+        let acct = account()?;
+        let bytes = security_framework::passwords::get_generic_password(SERVICE, &acct).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// `set_generic_password` creates or updates in place, so this also carries
+    /// the refreshed-token write path — the rotated refresh token must land
+    /// back in the same place Claude Code itself reads, or a second refresh
+    /// reuses an already-invalidated token and signs the CLI out entirely.
+    pub fn write(root: &serde_json::Value) -> Result<(), String> {
+        let acct = account().ok_or_else(|| "no macOS account name".to_string())?;
+        let bytes = serde_json::to_vec(root).map_err(|e| format!("serialize: {e}"))?;
+        security_framework::passwords::set_generic_password(SERVICE, &acct, &bytes)
+            .map_err(|e| format!("keychain write: {e}"))
+    }
+}
+
+/// The raw `{"claudeAiOauth": {...}}` document, wherever this platform actually
+/// keeps it. macOS prefers the Keychain and falls back to the file only if
+/// nothing is there — some non-standard installs still use it.
+fn load_claude_root(home: &Path) -> Option<serde_json::Value> {
+    #[cfg(target_os = "macos")]
+    if let Some(v) = claude_keychain::read() {
+        return Some(v);
+    }
+    read_json_file(&credentials_path(home))
+}
+
 struct ClaudeOAuth {
     access_token: String,
     refresh_token: Option<String>,
@@ -427,7 +467,7 @@ fn claude_oauth_from_value(v: &serde_json::Value) -> Option<ClaudeOAuth> {
 }
 
 fn claude_oauth(home: &Path) -> Option<ClaudeOAuth> {
-    let v = read_json_file(&credentials_path(home))?;
+    let v = load_claude_root(home)?;
     claude_oauth_from_value(&v)
 }
 
@@ -473,8 +513,7 @@ fn parse_oauth_token_response(body: &str) -> Result<RefreshedTokens, String> {
 }
 
 fn write_refreshed_credentials(home: &Path, tokens: &RefreshedTokens) -> Result<(), String> {
-    let path = credentials_path(home);
-    let mut root = read_json_file(&path).ok_or_else(|| "credentials missing".to_string())?;
+    let mut root = load_claude_root(home).ok_or_else(|| "credentials missing".to_string())?;
     let oauth = root
         .get_mut("claudeAiOauth")
         .ok_or_else(|| "no claudeAiOauth".to_string())?;
@@ -491,6 +530,15 @@ fn write_refreshed_credentials(home: &Path, tokens: &RefreshedTokens) -> Result<
         oauth["refreshTokenExpiresAt"] = serde_json::Value::Number((now_ms + secs * 1000).into());
     }
 
+    // Write back to wherever it came from. On macOS that's the Keychain — a
+    // file write here would land somewhere Claude Code itself never reads,
+    // leaving a stale copy while the CLI keeps using the un-rotated token.
+    #[cfg(target_os = "macos")]
+    if claude_keychain::read().is_some() {
+        return claude_keychain::write(&root);
+    }
+
+    let path = credentials_path(home);
     let txt = serde_json::to_string(&root).map_err(|e| format!("serialize: {e}"))?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, txt.as_bytes()).map_err(|e| format!("write tmp: {e}"))?;
@@ -863,7 +911,20 @@ fn sanitize_grok_header_value(v: &str) -> Option<&str> {
 fn grok_client_version() -> Option<String> {
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new("grok")
+    // Prefer whatever `grok` resolves to on PATH; fall back to the CLI's own install
+    // directory, which is not on PATH for a GUI app launched from Finder/Dock on macOS.
+    let on_path = crate::paths::GROK_BIN_NAME;
+    let installed = crate::paths::home()
+        .join(".grok")
+        .join("bin")
+        .join(crate::paths::GROK_BIN_NAME);
+    let program = if installed.exists() {
+        installed.into_os_string()
+    } else {
+        on_path.into()
+    };
+
+    let mut child = Command::new(program)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1458,6 +1519,30 @@ mod tests {
         assert_eq!(u.windows.len(), 2);
         assert_eq!(u.windows[0].label, "5h");
         assert!((u.windows[1].remaining_pct - 60.0).abs() < 1e-6);
+    }
+
+    /// The macOS Keychain entry ("Claude Code-credentials") holds exactly this
+    /// shape — pins it against drift in `claude_oauth_from_value`, since the two
+    /// are maintained in different files and nothing else would catch a rename.
+    #[test]
+    fn claude_oauth_from_value_reads_the_keychain_entry_shape() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{
+              "claudeAiOauth": {
+                "accessToken": "sk-ant-oat-fake",
+                "refreshToken": "sk-ant-ort-fake",
+                "expiresAt": 1771609401511,
+                "scopes": ["user:inference", "user:profile"],
+                "subscriptionType": "max",
+                "rateLimitTier": "default_claude_ai"
+              }
+            }"#,
+        )
+        .unwrap();
+        let oauth = claude_oauth_from_value(&v).expect("parses");
+        assert_eq!(oauth.access_token, "sk-ant-oat-fake");
+        assert_eq!(oauth.refresh_token.as_deref(), Some("sk-ant-ort-fake"));
+        assert_eq!(oauth.expires_at_ms, Some(1771609401511));
     }
 
     #[test]

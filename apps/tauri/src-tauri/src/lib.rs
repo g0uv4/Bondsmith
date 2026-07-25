@@ -2,6 +2,9 @@
 //! WebView paints the floating island UI.
 mod bridge;
 mod install;
+#[cfg(target_os = "macos")]
+mod macos;
+mod paths;
 mod scan;
 mod state;
 mod usage;
@@ -26,6 +29,17 @@ use tauri::{
 
 const COLLAPSED_W: f64 = 360.0;
 const COLLAPSED_H: f64 = 52.0;
+/// Width the row of status lights actually occupies beside the housing: three
+/// 7pt dots, 7pt apart, plus the gap separating them from the housing. Kept in
+/// step with `.notch-light` in fluent.css — an over-generous guess here would
+/// reject the one-row layout on menu bars that can in fact hold it.
+const NOTCH_LIGHTS_W: f64 = 3.0 * 7.0 + 2.0 * 7.0 + 12.0;
+/// Breathing room between the lights and the island's outer edge.
+const NOTCH_EDGE_PAD: f64 = 12.0;
+/// Expanded width of the docked island. Deliberately narrow: the panel is drawn
+/// over the menu bar, so every extra point hides more of it.
+const NOTCH_EXPANDED_W: f64 = 300.0;
+
 const EXPANDED_DEFAULT_W: f64 = 440.0;
 const EXPANDED_DEFAULT_H: f64 = 520.0;
 const MIN_EXPANDED_W: f64 = 320.0;
@@ -43,6 +57,17 @@ struct UiFlags {
     expanded_h: Mutex<f64>,
     /// Last known logical position (None = never set → top-center once).
     position: Mutex<Option<(f64, f64)>>,
+    /// Camera housing of the menu-bar screen as `(center_x, width, height)` in
+    /// logical points, or None when there is none. The island docks to it, so
+    /// this overrides the remembered position rather than merely seeding it.
+    notch: Mutex<Option<(f64, f64, f64)>>,
+    /// How the docked island arranges itself. Only "left" and "none" today —
+    /// the lights sit left of the housing because the right of the menu bar is
+    /// where the system's own status items live, and an island drawn above
+    /// them simply hides them.
+    notch_mode: Mutex<&'static str>,
+    /// Padding claimed left and right of the housing, in logical points.
+    notch_pads: Mutex<(f64, f64)>,
     /// UI theme preference: system | dark | light (persisted in window.json).
     theme: Mutex<String>,
 }
@@ -142,8 +167,11 @@ fn work_area_logical(flags: &UiFlags) -> (f64, f64, f64, f64) {
 fn refresh_display_cache(app: &AppHandle, flags: &UiFlags) {
     if let Ok(Some(m)) = app.primary_monitor() {
         let scale = m.scale_factor();
-        let size = m.size();
-        let pos = m.position();
+        // `work_area` excludes the taskbar / Dock / macOS menu bar. Without it the
+        // island would be placed under the menu bar at `y + 6` on macOS.
+        let area = m.work_area();
+        let size = area.size;
+        let pos = area.position;
         *flags.scale_factor.lock() = scale;
         *flags.work_area.lock() = (
             pos.x as f64 / scale,
@@ -152,10 +180,50 @@ fn refresh_display_cache(app: &AppHandle, flags: &UiFlags) {
             size.height as f64 / scale,
         );
     }
+    #[cfg(target_os = "macos")]
+    {
+        // NSScreen is main-thread-only and returns None off it, which would
+        // silently undock the island — keep the last reading in that case.
+        if let Some(m) = macos::notch_metrics() {
+            *flags.notch.lock() = Some((m.center_x(), m.notch_width, m.notch_height));
+            *flags.notch_mode.lock() = "left";
+            *flags.notch_pads.lock() = (NOTCH_LIGHTS_W + NOTCH_EDGE_PAD, NOTCH_EDGE_PAD);
+        }
+    }
+}
+
+/// Where the island sits when docked to the camera housing: horizontally
+/// centred on it, flush with the top of the screen so the two read as one
+/// shape. `None` on a screen without a notch, where the caller falls back to
+/// the work-area placement.
+fn notch_anchor(flags: &UiFlags, _w: f64) -> Option<(f64, f64)> {
+    let (center_x, width, _) = (*flags.notch.lock())?;
+    let (left_pad, _) = *flags.notch_pads.lock();
+    // Anchored to the housing's left edge, not to the window's centre: the
+    // island is deliberately lopsided when the lights sit on one side.
+    Some((((center_x - width / 2.0) - left_pad).round(), 0.0))
+}
+
+/// Collapsed island size. Docked, it matches the housing's height exactly and
+/// spans the housing plus whatever padding the chosen layout claims.
+fn collapsed_size(flags: &UiFlags) -> (f64, f64) {
+    match *flags.notch.lock() {
+        Some((_, width, height)) => {
+            let (left_pad, right_pad) = *flags.notch_pads.lock();
+            (left_pad + width + right_pad, height)
+        }
+        None => (COLLAPSED_W, COLLAPSED_H),
+    }
 }
 
 fn clamp_expanded(flags: &UiFlags, w: f64, h: f64) -> (f64, f64) {
     let (_, _, aw, ah) = work_area_logical(flags);
+    // Docked, the width is a design constant and the height follows the content,
+    // so the free-floating minimums would only fight the layout.
+    if let Some((_, _, notch_h)) = *flags.notch.lock() {
+        let max_h = (ah * 0.92).max(notch_h + 80.0);
+        return (NOTCH_EXPANDED_W, h.clamp(notch_h + 40.0, max_h).round());
+    }
     window_geom::clamp_expanded_size(w, h, aw, ah, MIN_EXPANDED_W, MIN_EXPANDED_H)
 }
 
@@ -170,13 +238,20 @@ fn remember_position_from_physical(flags: &UiFlags, x: i32, y: i32) {
 }
 
 fn apply_size_at_position(app: &AppHandle, flags: &Arc<UiFlags>, w: f64, h: f64, expanded: bool) {
-    // Prefer the last user-moved position, then top-center. Do not query HWND
-    // position here: this function can be called by worker-backed commands.
-    let (x, y) = flags
-        .position
-        .lock()
-        .unwrap_or_else(|| default_top_center(flags, w, h));
-    let (x, y) = clamp_position(flags, x, y, w, h);
+    // Docking to the notch wins outright: the island is anchored to it, and a
+    // stale remembered position would drag it back out from under the housing.
+    // Otherwise prefer the last user-moved position, then top-center. Do not
+    // query HWND position here: this can be called by worker-backed commands.
+    let (x, y) = match notch_anchor(flags, w) {
+        Some(anchor) => anchor,
+        None => {
+            let (x, y) = flags
+                .position
+                .lock()
+                .unwrap_or_else(|| default_top_center(flags, w, h));
+            clamp_position(flags, x, y, w, h)
+        }
+    };
     *flags.position.lock() = Some((x, y));
     set_bounds_main(app, Arc::clone(flags), x, y, w, h, expanded, true);
 }
@@ -204,6 +279,10 @@ fn set_bounds_main(
         }
         *active = true;
     }
+    let docked = flags.notch.lock().is_some();
+    // Only the non-macOS branch consumes this; macOS owns the level itself.
+    #[cfg(target_os = "macos")]
+    let _ = always_on_top;
     let app_c = app.clone();
     let flags_for_main = Arc::clone(&flags);
     let result = app.run_on_main_thread(move || {
@@ -215,16 +294,39 @@ fn set_bounds_main(
             let _ = win.set_size(LogicalSize::new(w, h));
             let _ = win.set_position(LogicalPosition::new(x, y));
             if expanded {
-                let _ = win.set_min_size(Some(LogicalSize::new(MIN_EXPANDED_W, MIN_EXPANDED_H)));
+                // Docked panels are sized by their content; the free-floating
+                // minimum would clamp them back up and clip the island.
+                let (min_w, min_h) = if docked {
+                    (200.0, 40.0)
+                } else {
+                    (MIN_EXPANDED_W, MIN_EXPANDED_H)
+                };
+                let _ = win.set_min_size(Some(LogicalSize::new(min_w, min_h)));
             } else {
-                let _ = win.set_min_size(Some(LogicalSize::new(COLLAPSED_W, COLLAPSED_H)));
+                let _ = win.set_min_size(Some(LogicalSize::new(w, h)));
                 let _ = win.set_resizable(false);
             }
+            // Not on macOS: the level set below is already above the menu bar,
+            // and Tauri's always-on-top would only drag it back under.
+            #[cfg(not(target_os = "macos"))]
             if always_on_top {
                 let _ = win.set_always_on_top(true);
             }
             let _ = win.set_ignore_cursor_events(false);
             let _ = win.show();
+            // Must come last. `set_always_on_top` drops the level back to
+            // NSFloatingWindowLevel (below the menu bar), and every `setFrame:`
+            // above — including `show` — re-runs AppKit's frame constraint, which
+            // shoves the window clear of the menu bar. Re-assert the level, then
+            // place by origin, which is not subject to that constraint.
+            #[cfg(target_os = "macos")]
+            if let Ok(ns_window) = win.ns_window() {
+                // Safety: Tauri's own NSWindow, and this closure runs on the main thread.
+                unsafe {
+                    macos::raise_above_menu_bar(ns_window);
+                    macos::set_top_left(ns_window, x, y);
+                }
+            }
         }
         *flags_for_main.programmatic_geometry.lock() = false;
     });
@@ -234,11 +336,13 @@ fn set_bounds_main(
 }
 
 fn place_initial(app: &AppHandle, flags: Arc<UiFlags>) {
-    let w = COLLAPSED_W;
-    let h = COLLAPSED_H;
-    let (x, y) = match *flags.position.lock() {
-        Some(position) => clamp_position(&flags, position.0, position.1, w, h),
-        None => default_top_center(&flags, w, h),
+    let (w, h) = collapsed_size(&flags);
+    let (x, y) = match notch_anchor(&flags, w) {
+        Some(anchor) => anchor,
+        None => match *flags.position.lock() {
+            Some(position) => clamp_position(&flags, position.0, position.1, w, h),
+            None => default_top_center(&flags, w, h),
+        },
     };
     *flags.position.lock() = Some((x, y));
     set_bounds_main(app, flags, x, y, w, h, false, true);
@@ -258,23 +362,26 @@ fn expand_window(app: &AppHandle, flags: Arc<UiFlags>) {
 
 fn collapse_window(app: &AppHandle, flags: Arc<UiFlags>) {
     *flags.expanded.lock() = false;
-    apply_size_at_position(app, &flags, COLLAPSED_W, COLLAPSED_H, false);
+    let (w, h) = collapsed_size(&flags);
+    apply_size_at_position(app, &flags, w, h, false);
     save_window_prefs_full(&flags);
     let _ = app.emit("expanded://update", false);
 }
 
 fn reset_position(app: &AppHandle, flags: Arc<UiFlags>) {
-    let w = if *flags.expanded.lock() {
+    let (cw, ch) = collapsed_size(&flags);
+    let expanded = *flags.expanded.lock();
+    let w = if expanded {
         *flags.expanded_w.lock()
     } else {
-        COLLAPSED_W
+        cw
     };
-    let h = if *flags.expanded.lock() {
+    let h = if expanded {
         *flags.expanded_h.lock()
     } else {
-        COLLAPSED_H
+        ch
     };
-    let (x, y) = default_top_center(&flags, w, h);
+    let (x, y) = notch_anchor(&flags, w).unwrap_or_else(|| default_top_center(&flags, w, h));
     *flags.position.lock() = Some((x, y));
     apply_size_at_position(app, &flags, w, h, *flags.expanded.lock());
     save_window_prefs_full(&flags);
@@ -323,6 +430,47 @@ fn apply_install(agent: String) -> ApplyResult {
 #[tauri::command]
 fn get_expanded(flags: State<'_, Arc<UiFlags>>) -> bool {
     *flags.expanded.lock()
+}
+
+/// Where the camera housing falls *within the window*, so the UI can keep its
+/// controls out from under it. All zeroes when there is no notch, which is the
+/// signal for the frontend to lay out as one continuous bar.
+#[derive(Debug, Clone, Copy, Serialize)]
+struct NotchLayout {
+    /// Housing width in CSS pixels; 0 when the screen has none.
+    width: f64,
+    /// Housing height in CSS pixels; 0 when the screen has none.
+    height: f64,
+    /// Distance from the window's left edge to the housing's left edge.
+    offset: f64,
+    /// "left" — lights in one row left of the housing; "none" — no housing on
+    /// this screen, lay out as an ordinary bar.
+    mode: &'static str,
+}
+
+#[tauri::command]
+fn get_notch_layout(flags: State<'_, Arc<UiFlags>>) -> NotchLayout {
+    let none = NotchLayout {
+        width: 0.0,
+        height: 0.0,
+        offset: 0.0,
+        mode: "none",
+    };
+    let Some((_, width, height)) = *flags.notch.lock() else {
+        return none;
+    };
+    if width <= 0.0 {
+        return none;
+    }
+    let (left_pad, _) = *flags.notch_pads.lock();
+    NotchLayout {
+        width,
+        height,
+        // The island is anchored to the housing's left edge, so the offset is
+        // simply the padding claimed on that side.
+        offset: left_pad,
+        mode: *flags.notch_mode.lock(),
+    }
 }
 
 #[tauri::command]
@@ -461,6 +609,9 @@ pub fn run() {
         expanded_w: Mutex::new(prefs.width),
         expanded_h: Mutex::new(prefs.height),
         position: Mutex::new(prefs.x.zip(prefs.y)),
+        notch: Mutex::new(None),
+        notch_mode: Mutex::new("none"),
+        notch_pads: Mutex::new((NOTCH_LIGHTS_W + NOTCH_EDGE_PAD, NOTCH_EDGE_PAD)),
         theme: Mutex::new(normalize_theme_pref(&prefs.theme)),
     });
     let flags_for_setup = Arc::clone(&flags);
@@ -479,6 +630,7 @@ pub fn run() {
             apply_install,
             get_expanded,
             set_expanded,
+            get_notch_layout,
             get_window_size,
             resize_to,
             set_resizing,
@@ -493,7 +645,20 @@ pub fn run() {
         .setup(move |app| {
             eprintln!("[bondsmiths] setup begin");
             let handle = app.handle().clone();
+
+            // macOS: `skipTaskbar` has no effect here — a Dock tile and the app menu
+            // are suppressed by the accessory activation policy instead. This is what
+            // makes Bondsmiths a menu-bar utility rather than a regular windowed app.
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
             refresh_display_cache(&handle, &flags);
+            #[cfg(target_os = "macos")]
+            eprintln!(
+                "[bondsmiths] notch: {:?} work_area: {:?}",
+                *flags.notch.lock(),
+                *flags.work_area.lock()
+            );
 
             // CRITICAL: do not set_size/set_position during setup on Windows —
             // it can freeze the UI thread ("Not Responding") before the event loop runs.
@@ -505,6 +670,17 @@ pub fn run() {
                 let _ = win.set_skip_taskbar(true);
                 let _ = win.set_ignore_cursor_events(false);
                 let _ = win.set_resizable(false);
+                // A floating island should follow the user across Spaces and stay put
+                // in full-screen apps, rather than being stranded on Desktop 1.
+                #[cfg(target_os = "macos")]
+                let _ = win.set_visible_on_all_workspaces(true);
+                // Docking to the notch means drawing in the menu bar strip, which
+                // `alwaysOnTop` alone does not reach — it stops below the menu bar.
+                #[cfg(target_os = "macos")]
+                if let Ok(ns_window) = win.ns_window() {
+                    // Safety: Tauri's own NSWindow, and setup runs on the main thread.
+                    unsafe { macos::raise_above_menu_bar(ns_window) };
+                }
 
                 let flags_move = Arc::clone(&flags);
                 win.on_window_event(move |event| {
@@ -528,13 +704,31 @@ pub fn run() {
                 thread::spawn(move || {
                     thread::sleep(Duration::from_millis(100));
                     eprintln!("[bondsmiths] deferred place_initial");
-                    place_initial(&app_pos, flags_pos);
+                    place_initial(&app_pos, Arc::clone(&flags_pos));
                     let app2 = app_pos.clone();
+                    let flags2 = Arc::clone(&flags_pos);
                     let _ = app_pos.run_on_main_thread(move || {
                         if let Some(win) = main_window(&app2) {
+                            #[cfg(not(target_os = "macos"))]
                             let _ = win.set_always_on_top(true);
-                            let _ = win.set_shadow(true);
+                            // A drop shadow around a shape that is meant to read as
+                            // part of the display bezel just outlines the illusion.
+                            let docked = flags2.notch.lock().is_some();
+                            let _ = win.set_shadow(!docked);
                             let _ = win.show();
+                            // These three each undo the docking — `set_always_on_top`
+                            // lowers the level back under the menu bar, and `show`
+                            // re-runs AppKit's frame constraint. Re-assert last.
+                            #[cfg(target_os = "macos")]
+                            if let (Ok(nsw), Some((x, y))) =
+                                (win.ns_window(), notch_anchor(&flags2, 0.0))
+                            {
+                                // Safety: Tauri's NSWindow, on the main thread.
+                                unsafe {
+                                    macos::raise_above_menu_bar(nsw);
+                                    macos::set_top_left(nsw, x, y);
+                                }
+                            }
                         }
                         eprintln!("[bondsmiths] place_initial done");
                     });
@@ -569,6 +763,9 @@ pub fn run() {
             let flags_tray = Arc::clone(&flags_for_setup);
             let mut tray = TrayIconBuilder::new()
                 .menu(&menu)
+                // macOS renders menu-bar icons as templates so they invert with the
+                // menu bar's light/dark appearance; `tooltip` is a no-op there.
+                .icon_as_template(cfg!(target_os = "macos"))
                 .tooltip("Bondsmiths · Agentic AI")
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "quit" => app.exit(0),
