@@ -78,3 +78,13 @@ export interface AgentUsage {
 export interface UsageSnapshot {
   agents: AgentUsage[];
 }
+
+/** Where the MacBook camera housing falls within the island window, in CSS
+ * pixels. All zero on screens without one, which means "lay out as one bar". */
+export interface NotchLayout {
+  width: number;
+  height: number;
+  offset: number;
+  /** "left" — lights in one row left of the housing; "none" — no housing. */
+  mode: "left" | "none";
+}

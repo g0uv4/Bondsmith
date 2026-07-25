@@ -34,49 +34,21 @@ pub struct ApplyResult {
     pub error: Option<String>,
 }
 
+use crate::paths::{self, GROK_BIN_NAME, HOOKS_BIN_NAME};
+
 fn home() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn appdata() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join("AppData").join("Roaming"))
-}
-
-fn localappdata() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join("AppData").join("Local"))
+    paths::home()
 }
 
 pub fn bondsmiths_data_dir() -> PathBuf {
-    appdata().join("Bondsmiths")
+    paths::bondsmiths_data_dir()
 }
 
-pub fn backup_dir() -> PathBuf {
-    bondsmiths_data_dir().join("backups")
-}
-
-fn backup_existing(path: &Path, label: &str) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
-    }
-    fs::create_dir_all(backup_dir()).map_err(|e| e.to_string())?;
-    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%f");
-    let backup = backup_dir().join(format!("{label}-{stamp}.bak"));
-    fs::copy(path, &backup).map_err(|e| {
-        format!(
-            "failed to back up {} to {}: {e}",
-            path.display(),
-            backup.display()
-        )
-    })?;
-    Ok(())
-}
+// No backup step: apply_claude/apply_grok/apply_codex run unconditionally on
+// every launch (see lib.rs setup()), so a pre-write copy here was never a
+// user-triggered safeguard — it was an unbounded file dump on every app start.
+// `replace_file` below is already tmp-write + rename, which is what actually
+// protects against a corrupt partial write.
 
 fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
@@ -119,36 +91,46 @@ fn copy_replace(source: &Path, dest: &Path) -> Result<(), String> {
 }
 
 fn hooks_runtime_path() -> PathBuf {
-    bondsmiths_data_dir()
-        .join("bin")
-        .join("bondsmiths-hooks.exe")
+    bondsmiths_data_dir().join("bin").join(HOOKS_BIN_NAME)
 }
 
 fn hooks_source_candidates(current_exe: &Path, dest: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(parent) = current_exe.parent() {
-        // For an installed app this same-directory sidecar is canonical.
-        candidates.push(parent.join("bondsmiths-hooks.exe"));
+        // For an installed app this same-directory sidecar is canonical. Inside a
+        // macOS `.app` that directory is `Contents/MacOS`, where Tauri also places
+        // the sidecar, so the same rule holds.
+        candidates.push(parent.join(HOOKS_BIN_NAME));
 
         // Development fallback: locate a workspace build artifact.
         for anc in parent.ancestors().take(8) {
-            candidates.push(
-                anc.join("target")
-                    .join("release")
-                    .join("bondsmiths-hooks.exe"),
-            );
-            candidates.push(
-                anc.join("target")
-                    .join("debug")
-                    .join("bondsmiths-hooks.exe"),
-            );
+            candidates.push(anc.join("target").join("release").join(HOOKS_BIN_NAME));
+            candidates.push(anc.join("target").join("debug").join(HOOKS_BIN_NAME));
         }
     }
     candidates.push(dest.to_path_buf());
     candidates
 }
 
-/// Stage the canonical hooks sidecar under %APPDATA%\Bondsmiths\bin.
+/// Copy the executable bit across, so a staged hooks binary stays runnable on Unix.
+#[cfg(unix)]
+fn make_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(path)
+        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?
+        .permissions();
+    // rwxr-xr-x — the agent CLIs run this as the current user via their own shell.
+    perms.set_mode(perms.mode() | 0o755);
+    fs::set_permissions(path, perms)
+        .map_err(|e| format!("failed to mark {} executable: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// Stage the canonical hooks sidecar under the platform data directory's `bin/`.
 pub fn ensure_hooks_exe() -> Result<PathBuf, String> {
     let dir = bondsmiths_data_dir().join("bin");
     fs::create_dir_all(&dir).map_err(|e| {
@@ -157,7 +139,7 @@ pub fn ensure_hooks_exe() -> Result<PathBuf, String> {
             dir.display()
         )
     })?;
-    let dest = dir.join("bondsmiths-hooks.exe");
+    let dest = dir.join(HOOKS_BIN_NAME);
 
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("failed to resolve the Bondsmiths executable path: {e}"))?;
@@ -165,6 +147,7 @@ pub fn ensure_hooks_exe() -> Result<PathBuf, String> {
     for source in hooks_source_candidates(&current_exe, &dest) {
         if source.exists() {
             if source == dest {
+                make_executable(&dest)?;
                 return Ok(dest);
             }
             copy_replace(&source, &dest).map_err(|e| {
@@ -174,11 +157,12 @@ pub fn ensure_hooks_exe() -> Result<PathBuf, String> {
                     dest.display()
                 )
             })?;
+            make_executable(&dest)?;
             return Ok(dest);
         }
     }
     Err(format!(
-        "bondsmiths-hooks.exe was not found beside {} or in a workspace target directory",
+        "{HOOKS_BIN_NAME} was not found beside {} or in a workspace target directory",
         current_exe.display()
     ))
 }
@@ -223,6 +207,9 @@ fn claude_settings_path() -> PathBuf {
     home().join(".claude").join("settings.json")
 }
 
+// PermissionRequest carries the approval decision; PreToolUse is status only.
+// The two are not redundant — dropping PermissionRequest disables approvals
+// entirely. See the normalize() comment in crates/bondsmiths-hooks.
 const CLAUDE_EVENTS: &[&str] = &[
     "PreToolUse",
     "PermissionRequest",
@@ -250,7 +237,7 @@ pub fn detect_claude() -> AgentDetect {
             }
         }
     }
-    let desktop = localappdata().join("AnthropicClaude").exists();
+    let desktop = paths::desktop_app_installed(&["AnthropicClaude"], "Claude");
     AgentDetect {
         found: p.parent().map(|d| d.exists()).unwrap_or(false) || has,
         installed,
@@ -290,6 +277,35 @@ fn build_claude_hooks(existing: &Value) -> Value {
         arr.push(entry.clone());
         map.insert((*event).to_string(), Value::Array(arr));
     }
+
+    // Strip our hooks off events we no longer register. The loop above only
+    // visits CLAUDE_EVENTS, so an entry written by an older build (notably
+    // PermissionRequest) would otherwise linger and keep firing.
+    let stale: Vec<String> = map
+        .iter()
+        .filter(|(event, value)| {
+            !CLAUDE_EVENTS.contains(&event.as_str())
+                && value
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(is_managed_hook))
+        })
+        .map(|(event, _)| event.clone())
+        .collect();
+    for event in stale {
+        let kept: Vec<Value> = map
+            .get(&event)
+            .and_then(|a| a.as_array())
+            .map(|a| a.iter().filter(|i| !is_managed_hook(i)).cloned().collect())
+            .unwrap_or_default();
+        // Drop the key entirely when we were the only hook on it, rather than
+        // leaving an empty array behind.
+        if kept.is_empty() {
+            map.remove(&event);
+        } else {
+            map.insert(event, Value::Array(kept));
+        }
+    }
+
     hooks
 }
 
@@ -314,8 +330,6 @@ pub fn apply_claude() -> ApplyResult {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        fs::create_dir_all(backup_dir()).map_err(|e| e.to_string())?;
-        backup_existing(&path, "claude-settings")?;
         let preview = preview_claude();
         replace_file(&path, format!("{}\n", preview.after).as_bytes())?;
         Ok(())
@@ -342,12 +356,12 @@ fn grok_hooks_path() -> PathBuf {
 pub fn detect_grok() -> AgentDetect {
     let grok_dir = home().join(".grok");
     let file = grok_hooks_path();
-    let bin = home().join(".grok").join("bin").join("grok.exe");
+    let bin = home().join(".grok").join("bin").join(GROK_BIN_NAME);
     AgentDetect {
         found: grok_dir.exists() || bin.exists(),
         installed: file.exists(),
         kind: if bin.exists() {
-            "CLI (grok.exe)".into()
+            format!("CLI ({GROK_BIN_NAME})")
         } else {
             "config present".into()
         },
@@ -397,8 +411,6 @@ pub fn apply_grok() -> ApplyResult {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        fs::create_dir_all(backup_dir()).map_err(|e| e.to_string())?;
-        backup_existing(&path, "grok-hooks")?;
         let preview = preview_grok();
         replace_file(&path, preview.after.as_bytes())?;
         Ok(())
@@ -426,7 +438,7 @@ pub fn detect_codex() -> AgentDetect {
     let cfg = home().join(".codex").join("config.toml");
     let sessions = home().join(".codex").join("sessions");
     let marker = codex_marker_path();
-    let desktop = localappdata().join("OpenAI").join("Codex").exists();
+    let desktop = paths::desktop_app_installed(&["OpenAI", "Codex"], "Codex");
     AgentDetect {
         found: cfg.exists() || sessions.exists(),
         installed: marker.exists(),
@@ -472,8 +484,6 @@ pub fn apply_codex() -> ApplyResult {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        fs::create_dir_all(backup_dir()).map_err(|e| e.to_string())?;
-        backup_existing(&path, "codex-marker")?;
         let preview = preview_codex();
         replace_file(&path, preview.after.as_bytes())?;
         Ok(())
@@ -517,7 +527,8 @@ pub fn apply(agent: &str) -> ApplyResult {
     }
 }
 
-/// Match Electron: %APPDATA%\Bondsmiths\onboarded.json
+/// Match Electron: `<data dir>/onboarded.json` (`%APPDATA%\Bondsmiths` on Windows,
+/// `~/Library/Application Support/Bondsmiths` on macOS).
 pub fn needs_onboarding_flag() -> bool {
     let dir = bondsmiths_data_dir();
     !dir.join("onboarded.json").exists() && !dir.join("onboarded").exists()
@@ -542,14 +553,14 @@ mod tests {
     #[test]
     fn hook_source_candidates_prefer_same_directory_sidecar() {
         let root = std::env::temp_dir().join("bondsmiths-install-source-order");
-        let current_exe = root.join("installed").join("bondsmiths-tauri.exe");
-        let dest = root.join("roaming").join("bondsmiths-hooks.exe");
+        let current_exe = root.join("installed").join("bondsmiths-tauri");
+        let dest = root.join("roaming").join(HOOKS_BIN_NAME);
 
         let candidates = hooks_source_candidates(&current_exe, &dest);
 
         assert_eq!(
             candidates.first(),
-            Some(&root.join("installed").join("bondsmiths-hooks.exe"))
+            Some(&root.join("installed").join(HOOKS_BIN_NAME))
         );
         assert_eq!(candidates.last(), Some(&dest));
     }
@@ -557,25 +568,76 @@ mod tests {
     #[test]
     fn hook_source_candidates_retain_workspace_release_and_debug_fallbacks() {
         let root = std::env::temp_dir().join("bondsmiths-install-dev-fallback");
-        let current_exe = root
-            .join("target")
-            .join("debug")
-            .join("bondsmiths-tauri.exe");
-        let dest = root.join("roaming").join("bondsmiths-hooks.exe");
+        let current_exe = root.join("target").join("debug").join("bondsmiths-tauri");
+        let dest = root.join("roaming").join(HOOKS_BIN_NAME);
 
         let candidates = hooks_source_candidates(&current_exe, &dest);
 
-        assert!(candidates.contains(
-            &root
-                .join("target")
-                .join("release")
-                .join("bondsmiths-hooks.exe")
-        ));
-        assert!(candidates.contains(
-            &root
-                .join("target")
-                .join("debug")
-                .join("bondsmiths-hooks.exe")
-        ));
+        assert!(candidates.contains(&root.join("target").join("release").join(HOOKS_BIN_NAME)));
+        assert!(candidates.contains(&root.join("target").join("debug").join(HOOKS_BIN_NAME)));
+    }
+
+    /// The hook command is written verbatim into each agent's settings and run by
+    /// its shell. On macOS the staged path contains a space ("Application Support"),
+    /// so the quoting has to survive it.
+    #[test]
+    fn hooks_shell_command_quotes_the_binary_path() {
+        let command = hooks_shell_command("claude");
+        assert!(command.starts_with('"'));
+        assert!(command.contains(&format!("{HOOKS_BIN_NAME}\" --source claude")));
+    }
+
+    /// PermissionRequest is the only event that carries an approval decision;
+    /// unregistering it silently turns the app into a notifier.
+    #[test]
+    fn claude_events_keep_the_approval_event() {
+        assert!(CLAUDE_EVENTS.contains(&"PermissionRequest"));
+        assert!(CLAUDE_EVENTS.contains(&"PreToolUse"));
+    }
+
+    /// Reinstalling has to retire our hooks from events we no longer register,
+    /// otherwise an entry written by an older build lingers and keeps firing.
+    #[test]
+    fn rebuilding_hooks_retires_managed_entries_on_dropped_events() {
+        let retired = "SubagentStop";
+        assert!(!CLAUDE_EVENTS.contains(&retired));
+        let existing = json!({
+            "hooks": {
+                retired: [{
+                    "matcher": "*",
+                    "hooks": [managed_hook("claude")],
+                }],
+            }
+        });
+
+        let hooks = build_claude_hooks(&existing);
+
+        assert!(hooks.get(retired).is_none());
+        assert!(hooks
+            .get("PermissionRequest")
+            .and_then(|a| a.as_array())
+            .is_some_and(|a| a.iter().any(is_managed_hook)));
+    }
+
+    /// Retiring an event must not evict hooks the user added themselves.
+    #[test]
+    fn retiring_an_event_preserves_foreign_hooks_on_it() {
+        let foreign =
+            json!({ "matcher": "*", "hooks": [{ "type": "command", "command": "mine" }] });
+        let existing = json!({
+            "hooks": {
+                "SubagentStop": [foreign.clone(), {
+                    "matcher": "*",
+                    "hooks": [managed_hook("claude")],
+                }],
+            }
+        });
+
+        let hooks = build_claude_hooks(&existing);
+
+        assert_eq!(
+            hooks.get("SubagentStop").and_then(|a| a.as_array()),
+            Some(&vec![foreign])
+        );
     }
 }

@@ -13,6 +13,16 @@ function asRecord(v: unknown): Record<string, unknown> {
   return v && typeof v === "object" ? (v as Record<string, unknown>) : {};
 }
 
+/** Tools that ride the permission channel without gating access to anything.
+ * They must never become a blocking approval card: the bridge's decision
+ * timeout is fail-closed, so an unattended prompt would be denied and lost.
+ * Kept in sync with NON_GATING_TOOLS in crates/bondsmiths-hooks. */
+const NON_GATING_TOOLS = new Set(["askuserquestion"]);
+
+function isNonGatingTool(tool: string): boolean {
+  return NON_GATING_TOOLS.has(tool.toLowerCase());
+}
+
 export function normalize(source: Source, raw: Record<string, unknown>): Envelope {
   const session_id =
     str(raw, ["session_id", "sessionId", "thread_id", "id", "conversation_id"]) ||
@@ -33,12 +43,19 @@ export function normalize(source: Source, raw: Record<string, unknown>): Envelop
     str(raw, ["summary", "message", "prompt", "last_assistant_message"]) ||
     (tool ? `tool:${tool}` : hookEvent || "event");
 
-  const isPreTool =
-    hookEvent.includes("pretool") ||
-    hookEvent === "pre_tool_use" ||
+  // Mirrors normalize() in crates/bondsmiths-hooks — that Rust binary is what
+  // actually ships, so any divergence here is a bug waiting to be inherited.
+  // Only a real permission dialog blocks. PreToolUse fires before EVERY tool
+  // call, so gating on it would ask the user to approve everything.
+  const isPermissionEvent =
     hookEvent.includes("permissionrequest") ||
-    hookEvent.includes("permission_request") ||
-    (hookEvent.includes("permission") && !hookEvent.includes("denied"));
+    (hookEvent.includes("permission") &&
+      !hookEvent.includes("denied") &&
+      !hookEvent.includes("mode"));
+  const isPermission = isPermissionEvent && !isNonGatingTool(tool);
+
+  const isPreTool =
+    hookEvent.includes("pretool") || hookEvent === "pre_tool_use";
 
   const isStop =
     hookEvent === "stop" ||
@@ -47,7 +64,7 @@ export function normalize(source: Source, raw: Record<string, unknown>): Envelop
     hookEvent.includes("turn-ended") ||
     hookEvent.includes("turn_ended");
 
-  if (isPreTool || (tool && hookEvent.includes("pre"))) {
+  if (isPermission) {
     event = "permission";
     needs_decision = true;
     const input = asRecord(raw.tool_input ?? raw.toolInput ?? raw.input);
@@ -60,6 +77,10 @@ export function normalize(source: Source, raw: Record<string, unknown>): Envelop
       raw,
     };
     summary = `${tool || "tool"} · ${detail || "permission"}`;
+  } else if (isPreTool) {
+    // Tool activity — status only, never blocks.
+    event = "tool_start";
+    summary = tool || "tool";
   } else if (isStop) {
     event = "stop";
     summary = summary || "stop";

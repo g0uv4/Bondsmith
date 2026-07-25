@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -23,6 +23,7 @@ import type {
   AppSnapshot,
   ApplyResult,
   DetectResult,
+  NotchLayout,
   PendingDecisionView,
   PreviewResult,
   Session,
@@ -38,7 +39,7 @@ const AGENTS: AgentId[] = ["claude", "codex", "grok"];
 const MAX_VISIBLE_SESSION_PIPS = 8;
 const MAX_SESSION_PIP_COLUMNS = 4;
 const THEME_OPTIONS: { id: ThemePreference; label: string; title: string }[] = [
-  { id: "system", label: "System", title: "Follow Windows light/dark" },
+  { id: "system", label: "System", title: "Follow the system light/dark setting" },
   { id: "dark", label: "Dark", title: "Midnight Fluent" },
   { id: "light", label: "Light", title: "Nord Mist" },
 ];
@@ -184,6 +185,39 @@ function statusLabel(s: Session) {
 export default function App() {
   const [snapshot, setSnapshot] = useState<AppSnapshot>({ sessions: [], pending: [] });
   const [expanded, setExpanded] = useState(false);
+  // All-zero until the backend answers, and on any screen without a camera
+  // housing — the layout then stays a single continuous bar.
+  const [notch, setNotch] = useState<NotchLayout>({
+    width: 0,
+    height: 0,
+    offset: 0,
+    mode: "none",
+  });
+  const docked = notch.mode !== "none" && notch.width > 0;
+  // Hover owns expansion when docked. Asymmetric delays: opening on a passing
+  // cursor is the annoying failure, closing early is the merely irritating one.
+  const hoverTimer = useRef<number | null>(null);
+  const hoverExpand = useCallback((next: boolean) => {
+    if (hoverTimer.current != null) window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = window.setTimeout(
+      () => {
+        hoverTimer.current = null;
+        void invoke<boolean>("set_expanded", { expanded: next })
+          .then(() => setExpanded(next))
+          .catch(() => undefined);
+      },
+      next ? 220 : 420,
+    );
+  }, []);
+  useEffect(
+    () => () => {
+      if (hoverTimer.current != null) window.clearTimeout(hoverTimer.current);
+    },
+    [],
+  );
+  // The docked panel is sized to whatever it actually renders, so the island
+  // never shows dead space below the last session.
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const [wizard, setWizard] = useState<WizardStep>("hidden");
   const [detect, setDetect] = useState<DetectResult | null>(null);
   const [openAgent, setOpenAgent] = useState<AgentId | null>(null);
@@ -235,6 +269,7 @@ export default function App() {
   useEffect(() => {
     void invoke<AppSnapshot>("get_snapshot").then(setSnapshot).catch(() => undefined);
     void invoke<boolean>("get_expanded").then(setExpanded).catch(() => undefined);
+    void invoke<NotchLayout>("get_notch_layout").then(setNotch).catch(() => undefined);
     void invoke<DetectResult>("detect_agents").then(setDetect).catch(() => undefined);
     loadUsage();
     // Match Rust CACHE_TTL (180s). Polling faster hits Anthropic's 429 bucket.
@@ -307,6 +342,21 @@ export default function App() {
   );
 
   const sessions = snapshot.sessions;
+  useEffect(() => {
+    if (!docked || !expanded) return;
+    const el = panelRef.current;
+    if (!el) return;
+    // Measure the content wrapper, never `.app`: that one is height:100%, so
+    // its scrollHeight is just the current window height and the panel would
+    // keep whatever size it already had.
+    const frame = window.requestAnimationFrame(() => {
+      const h = Math.ceil(notch.height + el.offsetHeight);
+      if (h > 0) {
+        void invoke("resize_to", { width: 300, height: h }).catch(() => undefined);
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [docked, expanded, notch.height, sessions, usageByAgent]);
 
   /** Drag edges/corner to resize expanded panel (solid island — no click-through). */
   const onResizePointerDown = useCallback(
@@ -498,12 +548,48 @@ export default function App() {
   );
 
   return (
-    <div className="app" data-theme={resolvedTheme}>
+    <div
+      className="app"
+      data-theme={resolvedTheme}
+      data-notch={docked ? notch.mode : undefined}
+      onPointerEnter={docked ? () => hoverExpand(true) : undefined}
+      onPointerLeave={docked ? () => hoverExpand(false) : undefined}
+      style={
+        notch.width > 0
+          ? ({
+              "--notch-w": `${notch.width}px`,
+              "--notch-h": `${notch.height}px`,
+              "--notch-offset": `${notch.offset}px`,
+            } as React.CSSProperties)
+          : undefined
+      }
+    >
+      {docked && (
+        <div
+          className="notch-island">
+          <span className="notch-wing">
+            {AGENTS.map((id) => (
+              <span
+                key={id}
+                className={`notch-light ${agentDotState(id)}`}
+                title={agentLabel(id)}
+              />
+            ))}
+          </span>
+          {/* Matches the housing exactly; nothing can be drawn here. */}
+          <span className="notch-housing" aria-hidden />
+          <span className="notch-tail" aria-hidden />
+        </div>
+      )}
+
       <div
         className="pill"
         title={`Bondsmiths · ${pillLabel} — drag to move · tap an agent`}
         onPointerDown={pillPointer(() => void toggle())}
       >
+        {/* Left wing. Sized to the housing's offset when docked, so the gap that
+            follows lands exactly on it rather than merely somewhere mid-row. */}
+        <span className="pill-wing">
         <span
           className={`pill-home ${waiting.length ? "warn" : ""} ${expanded ? "open" : ""}`}
           role="button"
@@ -526,6 +612,7 @@ export default function App() {
         </span>
 
         <span className="pill-sep" aria-hidden />
+        </span>
 
         <span className="agent-caps" aria-label="Agent status">
           {AGENTS.map((id) => {
@@ -642,7 +729,67 @@ export default function App() {
       </div>
 
       {expanded && (
-        <div className="panel">
+        <div
+          className="panel"
+          data-docked={docked && wizard === "hidden" && !openAgent ? "true" : undefined}
+        >
+          {docked && wizard === "hidden" && !openAgent && (
+            <div className="notch-panel" ref={panelRef}>
+              {AGENTS.map((id) => {
+                const rows = sessions.filter((s) => s.source === id);
+                const usage = usageByAgent[id];
+                const { text: usageText } = usageCompactText(usage);
+                const row = agentRows.find((candidate) => candidate.id === id);
+                const pips = buildSessionPips(row?.pipSessions ?? [], doneAckAt[id] ?? 0);
+                return (
+                  <div className="na-agent" key={id}>
+                    <div className="na-head">
+                      <AgentIcon id={id} size={13} />
+                      <span className="na-name">{agentLabel(id)}</span>
+                      <span className="na-pips">
+                        {pips.length > 0 ? (
+                          pips.slice(0, MAX_VISIBLE_SESSION_PIPS).map((p) => (
+                            <span key={p.sessionId} className={`notch-light ${p.state}`} />
+                          ))
+                        ) : (
+                          <span className={`notch-light ${agentDotState(id)}`} />
+                        )}
+                      </span>
+                      <span className="na-usage">{usageText}</span>
+                    </div>
+                    {rows.length > 0 ? (
+                      <ul className="na-sessions">
+                        {rows.slice(0, 4).map((s) => (
+                          <li key={s.session_id} title={statusLabel(s)}>
+                            <span className="na-title">{s.title || s.cwd || s.session_id}</span>
+                            <span
+                              className={`notch-light na-session-light ${s.status === "stale" ? "running" : s.status}`}
+                            />
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="na-empty">No sessions</p>
+                    )}
+                  </div>
+                );
+              })}
+              <div className="na-footer">
+                {themeControl}
+                <button
+                  type="button"
+                  className="na-setup"
+                  title="Connect or re-check agents"
+                  onClick={() => {
+                    void loadDetect();
+                    setWizard("welcome");
+                  }}
+                >
+                  Setup
+                </button>
+              </div>
+            </div>
+          )}
           <div
             className="resize-handle resize-e"
             title="Drag to resize"

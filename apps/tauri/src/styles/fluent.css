@@ -858,3 +858,314 @@ button.row.agent-row:hover {
   color: var(--muted);
   line-height: 1.45;
 }
+
+/* ── MacBook notch docking ───────────────────────────────────────────────────
+   The island is anchored to the camera housing and draws in the menu bar strip.
+   Everything here is scoped to [data-notch], so screens without one keep the
+   original free-floating capsule. */
+
+/* Reserves the housing's width mid-row, splitting the controls into two wings
+   either side of it. Sized by the backend, which reads the real geometry. */
+.notch-gap {
+  flex: 0 0 var(--notch-w);
+  align-self: stretch;
+}
+
+.app[data-notch] {
+  /* Black, not the theme background: the housing is black in both themes and
+     the island has to read as an extension of it, not a panel stuck to it. */
+  background: #000 !important;
+  padding: 0;
+  /* Flush with the top edge of the screen, so only the bottom corners curve. */
+  border-radius: 0 0 16px 16px;
+}
+
+.app[data-notch] .pill {
+  /* The strip itself is the island now — the capsule's own chrome would draw a
+     second, smaller shape inside it. */
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  border-radius: 0;
+  padding: 0 12px;
+  min-height: var(--notch-h);
+}
+
+/* The separator sat between the home button and the agents; against the
+   housing edge it reads as clutter. */
+.app[data-notch] .pill-sep {
+  display: none;
+}
+
+/* Wraps the controls that sit left of the housing. Without a notch it is an
+   ordinary inline group and contributes nothing. */
+.pill-wing {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.app[data-notch] .pill {
+  /* Padding would shift the wings out of step with the housing, which is
+     measured from the window edge. */
+  padding: 0;
+  gap: 0;
+}
+
+.app[data-notch] .pill-wing {
+  flex: 0 0 var(--notch-offset);
+  justify-content: center;
+}
+
+.app[data-notch] .agent-caps {
+  flex: 1 1 auto;
+  justify-content: center;
+}
+
+/* ── Docked island ───────────────────────────────────────────────────────────
+   Replaces the capsule entirely when anchored to the camera housing. The strip
+   is exactly the housing's height, so it reads as the housing widened rather
+   than a window parked beneath it. */
+
+.app[data-notch] .pill,
+.app[data-notch] .notch-gap {
+  display: none;
+}
+
+.notch-island {
+  display: flex;
+  align-items: center;
+  height: var(--notch-h);
+  cursor: grab;
+}
+
+.notch-island:active {
+  cursor: grabbing;
+}
+
+/* Stands in for the physical cutout: reserved, never drawn into. */
+.notch-housing {
+  flex: 0 0 var(--notch-w);
+  align-self: stretch;
+}
+
+.notch-wing {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+
+.notch-light {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex-shrink: 0;
+}
+
+/* Breathing is reserved for work actually in flight — a light that always
+   pulses stops carrying information. */
+.notch-light.running {
+  background: #5dcaa5;
+  animation: notch-breathe 2.4s ease-in-out infinite;
+}
+
+.notch-light.waiting {
+  background: #e6a417;
+  animation: notch-breathe 1s ease-in-out infinite;
+}
+
+.notch-light.done {
+  background: #5dcaa5;
+}
+
+.notch-light.error {
+  background: #e24b4a;
+}
+
+@keyframes notch-breathe {
+  0%,
+  100% {
+    opacity: 0.32;
+    transform: scale(0.82);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* Wings are pinned to the padding the backend claimed, not split evenly: the
+   housing must land on the physical cutout to the point. */
+.notch-island .notch-wing {
+  flex: 0 0 var(--notch-offset);
+}
+
+.notch-tail {
+  flex: 1 1 auto;
+}
+
+/* ── Docked expanded panel ───────────────────────────────────────────────────
+   Same black surface as the collapsed strip, continuing straight down from it,
+   so expanding reads as the island growing rather than a window opening. */
+
+.app[data-notch] .panel {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  border-radius: 0;
+  padding: 0;
+  margin: 0;
+}
+
+/* Chrome that belongs to the free-floating window: a fixed-width island cannot
+   be drag-resized, and the theme row would crowd a 300pt panel. */
+.app[data-notch] .panel[data-docked] > *:not(.notch-panel) {
+  display: none;
+}
+
+.notch-panel {
+  padding: 2px 0 10px;
+}
+
+.na-agent {
+  padding: 6px 14px 8px;
+}
+
+.na-agent + .na-agent {
+  border-top: 0.5px solid #1e1e21;
+}
+
+.na-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The panel is always black regardless of the light/dark theme toggle, but
+   .agent-icon's color comes from --agent-* vars that flip per theme for a
+   light background. Pin the dark-on-light variants here so the mark stays
+   visible no matter what the toggle above is set to. */
+.na-head .agent-icon-claude {
+  color: #d97757;
+}
+
+.na-head .agent-icon-codex {
+  color: #e8eaed;
+}
+
+.na-head .agent-icon-grok {
+  color: #f0f0f0;
+}
+
+.na-head .agent-icon {
+  flex-shrink: 0;
+}
+
+.na-name {
+  font-size: 12px;
+  color: #f2f2f3;
+}
+
+.na-pips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.na-usage {
+  margin-left: auto;
+  font-size: 11px;
+  color: #8b8b90;
+  font-variant-numeric: tabular-nums;
+}
+
+.na-sessions {
+  list-style: none;
+  margin: 5px 0 0;
+  padding: 0;
+}
+
+.na-sessions li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 0 2px 2px;
+}
+
+/* Session titles are arbitrary user text; let them truncate rather than force
+   the island wider than the width it was designed to hold. */
+.na-title {
+  font-size: 11px;
+  color: #b9b9be;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Per-session status, same breathing-dot language as the collapsed strip and
+   the agent-level pips above — no status words in the docked panel. */
+.na-session-light {
+  margin-left: auto;
+  width: 6px;
+  height: 6px;
+}
+
+.na-empty {
+  margin: 5px 0 0;
+  font-size: 11px;
+  color: #5f5f64;
+}
+
+/* One quiet row for the things that have nowhere else to live once the island
+   drops its window chrome. */
+.na-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px 2px;
+  margin-top: 4px;
+  border-top: 0.5px solid #1e1e21;
+}
+
+.app[data-notch] .na-footer .theme-seg {
+  display: flex;
+  gap: 2px;
+  background: #131315;
+  border: none;
+  border-radius: 6px;
+  padding: 2px;
+}
+
+.app[data-notch] .na-footer .theme-seg button {
+  border: none;
+  background: transparent;
+  color: #8b8b90;
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  min-height: 0;
+}
+
+.app[data-notch] .na-footer .theme-seg button.active {
+  background: #2a2a2e;
+  color: #f2f2f3;
+}
+
+.na-setup {
+  margin-left: auto;
+  border: 0.5px solid #2f2f33;
+  background: transparent;
+  color: #b9b9be;
+  font-size: 10px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  min-height: 0;
+}
+
+.na-setup:hover {
+  color: #f2f2f3;
+  border-color: #45454a;
+}
